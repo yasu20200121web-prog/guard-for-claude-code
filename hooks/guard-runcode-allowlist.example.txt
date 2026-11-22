@@ -1,0 +1,10 @@
+# guard.js run-code allowlist (optional feature, managed by you; do not let Claude edit it)
+# To use it, copy this file to ~/.claude/hooks/guard-runcode-allowlist.txt.
+# While that file exists, playwright-cli run-code may run only the scripts listed here
+# without the publish flag.
+# One entry per line. Each run-code call must name only listed scripts, as an argument or with --filename.
+# The value must equal an entry or end with /entry (case and / \ are ignored), so list full paths.
+# Inline code and other options after run-code are not allowed.
+# List only scripts that a person has confirmed are read-only and write nothing.
+# Example:
+# C:/Users/you/tools/read-only-report.js

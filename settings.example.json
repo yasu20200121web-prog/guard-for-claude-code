@@ -1,0 +1,58 @@
+{
+  "_comment": "Merge the 'hooks' and 'permissions' sections into ~/.claude/settings.json. Replace <HOME> with your home directory using FORWARD slashes (e.g. C:/Users/you or /Users/you), or generate this file with: node tools/install.js --print-settings",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<HOME>/.claude/hooks/guard.js\"" }
+        ]
+      },
+      {
+        "matcher": "mcp__(plugin_playwright_playwright|playwright)__browser_(click|type|fill_form|file_upload|press_key|select_option|handle_dialog|drag|drop|run_code_unsafe|run_code|mouse_click_xy|mouse_drag_xy|evaluate)",
+        "hooks": [
+          { "type": "command", "command": "node \"<HOME>/.claude/hooks/guard.js\"" }
+        ]
+      },
+      {
+        "matcher": "mcp__claude-in-chrome__(javascript_tool|browser_batch|computer|form_input|file_upload|shortcuts_execute|upload_image)",
+        "hooks": [
+          { "type": "command", "command": "node \"<HOME>/.claude/hooks/guard.js\"" }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(ls:*)",
+      "Bash(cat:*)",
+      "Bash(grep:*)",
+      "Bash(git status:*)",
+      "Bash(git log:*)",
+      "Bash(git diff:*)",
+      "PowerShell(Get-ChildItem *)",
+      "PowerShell(Get-Content *)"
+    ],
+    "deny": [
+      "Bash(rm -rf /)",
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~)",
+      "Bash(rm -rf ~/*)",
+      "Bash(rm -rf $HOME)",
+      "Bash(rm -rf $HOME/*)",
+      "Bash(git push --force origin main*)",
+      "Bash(git push -f origin main*)",
+      "Edit(~/.claude/guard-allow/**)",
+      "Edit(~/.claude/hooks/guard*)"
+    ],
+    "ask": [
+      "Bash(rm -rf *)",
+      "Bash(git reset --hard *)",
+      "Bash(git push --force *)",
+      "Bash(git push -f *)",
+      "Bash(git clean -fd*)",
+      "PowerShell(Remove-Item *-Recurse*)",
+      "PowerShell(Remove-Item *-Force*)"
+    ]
+  }
+}
