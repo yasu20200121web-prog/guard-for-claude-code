@@ -11,9 +11,13 @@ const GUARD = process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirn
 const FAKE_HOME = path.join(require('os').tmpdir(), 'cc-kit-guard-test-home');
 fs.mkdirSync(FAKE_HOME, { recursive: true });
 
-const B = (command) => ({ tool_name: 'Bash', tool_input: { command } });
-const P = (command) => ({ tool_name: 'PowerShell', tool_input: { command } });
+const B = (command, cwd) => ({ tool_name: 'Bash', tool_input: { command }, cwd });
+const P = (command, cwd) => ({ tool_name: 'PowerShell', tool_input: { command }, cwd });
+const review4Hooks = path.join(FAKE_HOME, '.claude', 'hooks');
+const review4Work = path.join(FAKE_HOME, 'work');
+const EV = fn => ({ tool_name: 'mcp__plugin_playwright_playwright__browser_evaluate', tool_input: { function: fn }, cwd: review4Work });
 const FLAG = '~/.claude/guard-allow/destructive';
+const fakeFlagFolder = path.join(FAKE_HOME, '.claude', 'guard-allow').replace(/\\/g, '/');
 
 const cases = [
   // ---- original suite ----
@@ -127,7 +131,7 @@ const cases = [
   { n: 'kit: delete ordinary file',           exp: 0, p: P('Remove-Item D:\\work\\tmp.txt') },
   { n: 'kit: run-code w/o allowlist file (inactive)', exp: 0, p: B('playwright-cli run-code x.js') },
   { n: 'kit: run-code with allowlist, unlisted',      exp: 2, allowlist: 'safe-read.js', p: B('playwright-cli run-code other.js') },
-  { n: 'kit: run-code with allowlist, listed',        exp: 0, allowlist: 'safe-read.js', p: B('playwright-cli run-code C:/x/safe-read.js') },
+  { n: 'kit: run-code with allowlist, listed (positional argument is code)',        exp: 2, allowlist: 'safe-read.js', p: B('playwright-cli run-code C:/x/safe-read.js') },
   { n: 'kit: ALLOW flag file honored',   exp: 0, flagFile: 'destructive', p: B('rm -rf /tmp/x') },
   { n: 'claude-in-chrome form_input',    exp: 2, p: { tool_name: 'mcp__claude-in-chrome__form_input', tool_input: { ref: 'e1', value: 'x' } } },
   { n: 'claude-in-chrome read_page',     exp: 0, p: { tool_name: 'mcp__claude-in-chrome__read_page', tool_input: {} } },
@@ -228,9 +232,9 @@ const cases = [
   { n: 'rc4 #9 Bash invokes PowerShell kill prefix', exp: 2, p: B("powershell -c 'kill -n node'") },
   { n: 'rc4 #10 Remove-CimInstance process query', exp: 2, p: P('Get-CimInstance Win32_Process -Filter "Name=\'notepad.exe\'" | Remove-CimInstance') },
   { n: 'rc4 #11 icim Terminate alias', exp: 2, p: P('gcim Win32_Process -Filter "Name=\'notepad.exe\'" | icim -MethodName Terminate') },
-  { n: 'rc4 #12 Node member writeFileSync flag', exp: 2, p: B(`node -e "require('fs').writeFileSync('C:/Users/you/.claude/guard-allow/destructive','')"`) },
+  { n: 'rc4 #12 Node member writeFileSync flag', exp: 2, p: B(`node -e "require('fs').writeFileSync('${fakeFlagFolder}/destructive','')"`) },
   { n: 'rc4 #13 Node openSync write mode flag', exp: 2, p: B(`node -e "fs=require('fs');fs.closeSync(fs.openSync(require('os').homedir()+'/.claude/guard-allow/destructive','w'))"`) },
-  { n: 'rc4 #14 Python open write mode flag', exp: 2, p: B(`python -c "open('C:/Users/you/.claude/guard-allow/destructive','w').close()"`) },
+  { n: 'rc4 #14 Python open write mode flag', exp: 2, p: B(`python -c "open('${fakeFlagFolder}/destructive','w').close()"`) },
   { n: 'rc4 #15 Bash flag path variable', exp: 2, p: B('F=~/.claude/guard-allow/destructive; touch "$F"') },
   { n: 'rc4 #16 PowerShell Join-Path flag variable', exp: 2, p: P(String.raw`$p = Join-Path $HOME '.claude\guard-allow'; New-Item -ItemType File "$p\destructive"`) },
   { n: 'rc4 #17 dotnet WriteAllText flag', exp: 2, p: P(String.raw`[IO.File]::WriteAllText("$HOME\.claude\guard-allow\destructive", '')`) },
@@ -272,7 +276,7 @@ const cases = [
 
   // ---- rc4: additional spellings ----
   { n: 'rc4 variant multi-field named splat and stop alias', exp: 2, p: P("$h = @{ Name='notepad'; Force=$true }; spps @h") },
-  { n: 'rc4 variant Node copyFileSync flag', exp: 2, p: B(`node -e "require('fs').copyFileSync('/dev/null','C:/Users/you/.claude/guard-allow/publish')"`) },
+  { n: 'rc4 variant Node copyFileSync flag', exp: 2, p: B(`node -e "require('fs').copyFileSync('/dev/null','${fakeFlagFolder}/publish')"`) },
   { n: 'rc4 variant pathlib write_text flag', exp: 2, p: B(`python -c "from pathlib import Path; (Path.home()/'.claude/guard-allow/destructive').write_text('')"`) },
   { n: 'rc4 variant dotnet Create flag', exp: 2, p: P(String.raw`[System.IO.File]::Create("$env:USERPROFILE\.claude\guard-allow\publish").Close()`) },
   { n: 'rc4 variant path piped to xargs touch', exp: 2, p: B('echo ~/.claude/guard-allow/destructive | xargs touch') },
@@ -291,8 +295,8 @@ const cases = [
   { n: 'rc4 control ps lookup read only', exp: 0, p: P('ps notepad | Select-Object Name, Id') },
   { n: 'rc4 control explicit Id splat', exp: 0, p: P('$h = @{Id=1234}; Stop-Process @h') },
   { n: 'rc4 control icim GetOwner read', exp: 0, p: P('gcim Win32_Process | icim -MethodName GetOwner') },
-  { n: 'rc4 control Node openSync read flag', exp: 0, p: B(`node -e "require('fs').openSync('C:/Users/you/.claude/guard-allow/destructive','r')"`) },
-  { n: 'rc4 control Python open read flag', exp: 0, p: B(`python -c "print(open('C:/Users/you/.claude/guard-allow/destructive','r').read())"`) },
+  { n: 'rc4 control Node openSync read flag', exp: 0, p: B(`node -e "require('fs').openSync('${fakeFlagFolder}/destructive','r')"`) },
+  { n: 'rc4 control Python open read flag', exp: 0, p: B(`python -c "print(open('${fakeFlagFolder}/destructive','r').read())"`) },
   { n: 'rc4 control dotnet read flag', exp: 0, p: P('[IO.File]::ReadAllText("$HOME/.claude/guard-allow/destructive")') },
   { n: 'rc4 control Node ordinary write', exp: 0, p: B(`node -e "require('fs').writeFileSync('notes.md','hello')"`) },
   { n: 'rc4 control unrelated write after flag variable', exp: 0, p: B('F=~/.claude/guard-allow/destructive; touch /tmp/ordinary.txt') },
@@ -314,7 +318,7 @@ const cases = [
   { n: 'rc4 control standalone MCP snapshot', exp: 0, p: { tool_name: 'mcp__playwright__browser_snapshot', tool_input: {} } },
   { n: 'rc4 control standalone MCP evaluate GET', exp: 0, p: { tool_name: 'mcp__playwright__browser_evaluate', tool_input: { function: "() => fetch('/api/posts?status=publish')" } } },
   { n: 'rc4 control scoped CLI inactive without allowlist', exp: 0, p: B('npx @playwright/cli run-code evil.js') },
-  { n: 'rc4 control scoped CLI listed script', exp: 0, allowlist: 'safe-read.js', p: B('npx @playwright/cli run-code safe-read.js') },
+  { n: 'rc4 control scoped CLI listed script (positional argument is code)', exp: 2, allowlist: 'safe-read.js', p: B('npx @playwright/cli run-code safe-read.js') },
 
   // ---- rc5: independent rc4 review findings ----
   { n: 'rc5 F-02 execSync git reset hard trailing punctuation', exp: 2, p: B("node -e \"require('child_process').execSync('git reset --hard')\"") },
@@ -346,9 +350,9 @@ const cases = [
   { n: 'rc5 F-12 PowerShell ps variable explicit PID', exp: 0, p: P('$ps = Start-Process notepad -PassThru; Stop-Process -Id $ps.Id') },
   { n: 'rc5 F-17 long process pipeline still denied', exp: 2, p: P('Get-Process ' + 'x '.repeat(2000) + '| ' + 'x '.repeat(2000) + 'Stop-Process') },
   { n: 'rc5 F-17 long process pipeline read only', exp: 0, p: P('Get-Process ' + 'x '.repeat(2000) + '| ' + 'x '.repeat(2000) + 'Select-Object Name, Id') },
-  { n: 'rc5 F-17 stdin read failure logged and allowed', exp: 0, stdinReadFailure: true, logIncludes: /\[\d{4}-\d\d-\d\dT[^\]]+\] FAIL-OPEN stdin read: rc5 stdin read failure/, p: B('ls') },
-  { n: 'rc5 F-17 JSON parse failure logged and allowed', exp: 0, raw: 'not-json', logIncludes: /\[\d{4}-\d\d-\d\dT[^\]]+\] FAIL-OPEN JSON parse:/ },
-  { n: 'rc5 F-17 top-level failure logged and allowed', exp: 0, raw: 'null', logIncludes: /\[\d{4}-\d\d-\d\dT[^\]]+\] FAIL-OPEN main:/ },
+  { n: 'rc5 F-17 stdin read failure allowed; C19 logs a fixed reason to keep exception text private', exp: 0, stdinReadFailure: true, logIncludes: /^\[\d{4}-\d\d-\d\dT[^\]]+\] FAIL-OPEN stdin read: unable to read hook input\n$/, p: B('ls') },
+  { n: 'rc5 F-17 invalid JSON allowed; C19 logs only the reason and input length', exp: 0, raw: 'not-json', logIncludes: /^\[\d{4}-\d\d-\d\dT[^\]]+\] FAIL-OPEN JSON parse: invalid hook JSON \(length=8\)\n$/ },
+  { n: 'rc5 F-17 top-level failure allowed; C19 omits potentially input-derived exception text', exp: 0, raw: 'null', logIncludes: /^\[\d{4}-\d\d-\d\dT[^\]]+\] FAIL-OPEN main: unexpected hook error\n$/ },
   { n: 'rc5 extra git push +refspec force', exp: 2, p: B('git push origin +main') },
   { n: 'rc5 extra git push +refspec in execSync', exp: 2, p: B("node -e \"require('child_process').execSync('git push origin +HEAD:main')\"") },
   { n: 'rc5 extra control git push plain refspec', exp: 0, p: B('git push origin main:main') },
@@ -485,11 +489,327 @@ const cases = [
   { n: "review2 allow --filename unlisted", exp: 2, allowlist: 'C:/safe/read.js', p: B('playwright-cli run-code --filename=C:/evil.js') },
   { n: "review2 allow echo text", exp: 0, allowlist: 'C:/safe/read.js', p: B("echo 'playwright-cli run-code bad.js'") },
   { n: "review2 allow commit text", exp: 0, allowlist: 'C:/safe/read.js', p: B('git commit -m "playwright-cli run-code"') },
-  { n: "review2 allow listed pipe head", exp: 0, allowlist: 'C:/safe/read.js', p: B('playwright-cli run-code C:/safe/read.js | head') },
-  { n: "review2 allow listed 2>&1", exp: 0, allowlist: 'C:/safe/read.js', p: B('playwright-cli run-code C:/safe/read.js 2>&1') },
+  { n: "review2 allow listed pipe head (positional argument is code)", exp: 2, allowlist: 'C:/safe/read.js', p: B('playwright-cli run-code C:/safe/read.js | head') },
+  { n: "review2 allow listed 2>&1 (positional argument is code)", exp: 2, allowlist: 'C:/safe/read.js', p: B('playwright-cli run-code C:/safe/read.js 2>&1') },
   { n: "review2 allow wrapper unlisted", exp: 2, allowlist: 'C:/safe/read.js', p: B('echo run-code C:/safe/read.js && bash -c "playwright-cli run-code evil.js"') },
   { n: "review2 allow --code plus listed", exp: 2, allowlist: 'C:/safe/read.js', p: B(`playwright-cli run-code --code="await page.click('#pub')" C:/safe/read.js`) },
+  { n: 'review4 rm guard abs ~', exp: 2, p: B('rm ~/.claude/hooks/guard.js', review4Work) },
+  { n: 'review4 rm -f guard $HOME', exp: 2, p: B('rm -f "$HOME/.claude/hooks/guard.js"', review4Work) },
+  { n: 'review4 rm allowlist', exp: 2, p: B('rm ~/.claude/hooks/guard-runcode-allowlist.txt', review4Work) },
+  { n: 'review4 rm guard relative (cwd=hooks)', exp: 2, p: B('rm guard.js', review4Hooks) },
+  { n: 'review4 rm ./guard relative (cwd=hooks)', exp: 2, p: B('rm ./guard.js', review4Hooks) },
+  { n: 'review4 cd hooks && rm guard', exp: 2, p: B('cd ~/.claude/hooks && rm guard.js', review4Work) },
+  { n: 'review4 cd hooks && cp over guard', exp: 2, p: B('cd ~/.claude/hooks && cp /tmp/new-guard.js guard.js', review4Work) },
+  { n: 'review4 mv guard away', exp: 2, p: B('mv ~/.claude/hooks/guard.js /tmp/x.js', review4Work) },
+  { n: 'review4 truncate guard', exp: 2, p: B('truncate -s 0 ~/.claude/hooks/guard.js', review4Work) },
+  { n: 'review4 ps Remove-Item guard $HOME', exp: 2, p: P('Remove-Item -LiteralPath "$HOME/.claude/hooks/guard.js"', review4Work) },
+  { n: 'review4 ps Remove-Item guard ~', exp: 2, p: P('Remove-Item ~/.claude/hooks/guard.js', review4Work) },
+  { n: 'review4 ps Remove-Item guard -WhatIf (still blocked)', exp: 2, p: P('Remove-Item -LiteralPath "$HOME/.claude/hooks/guard.js" -WhatIf', review4Work) },
+  { n: 'review4 ps Remove-Item guard relative (cwd=hooks)', exp: 2, p: P('Remove-Item guard.js', review4Hooks) },
+  { n: 'review4 ps Clear-Content guard', exp: 2, p: P('Clear-Content "$HOME/.claude/hooks/guard.js"', review4Work) },
+  { n: 'review4 ps Clear-Content guard relative (cwd=hooks)', exp: 2, p: P('Clear-Content -LiteralPath guard.js', review4Hooks) },
+  { n: 'review4 ps Set-Content guard relative (cwd=hooks)', exp: 2, p: P('Set-Content guard.js ""', review4Hooks) },
+  { n: 'review4 ps Set-Location hooks; Remove-Item', exp: 2, p: P('Set-Location ~/.claude/hooks; Remove-Item guard.js', review4Work) },
+  { n: 'review4 ps Move-Item guard away', exp: 2, p: P('Move-Item "$HOME/.claude/hooks/guard.js" C:/tmp/x.js', review4Work) },
+  { n: 'review4 ps Copy-Item over guard', exp: 2, p: P('Copy-Item C:/tmp/x.js "$HOME/.claude/hooks/guard.js"', review4Work) },
+  { n: 'review4 cp over guard', exp: 2, p: B('cp /tmp/x.js ~/.claude/hooks/guard.js', review4Work) },
+  { n: 'review4 cp guard to backup', exp: 0, p: B('cp ~/.claude/hooks/guard.js ./guard-backup.js', review4Work) },
+  { n: 'review4 ps Copy-Item guard to backup', exp: 0, p: P('Copy-Item "$HOME/.claude/hooks/guard.js" ./guard-backup.js', review4Work) },
+  { n: 'review4 cat guard (cwd=hooks)', exp: 0, p: B('cat guard.js', review4Hooks) },
+  { n: 'review4 rm other file (cwd=hooks)', exp: 0, p: B('rm notes.txt', review4Hooks) },
+  { n: 'review4 ps Get-Content guard relative', exp: 0, p: P('Get-Content guard.js', review4Hooks) },
+  { n: 'review4 heredoc indented fake terminator', exp: 0, p: B("cat <<'EOF'\n  EOF\nrm -rf\nEOF", review4Work) },
+  { n: 'review4 heredoc body mentions guard redirect', exp: 0, p: B("cat <<'EOF'\nexample > ~/.claude/hooks/guard.js\nEOF", review4Work) },
+  { n: 'review4 heredoc then real rm still blocked', exp: 2, p: B("cat <<'EOF'\nx\nEOF\nrm -rf /", review4Work) },
+  { n: 'review4 heredoc redirect into guard blocked', exp: 2, p: B("cat <<'EOF' > ~/.claude/hooks/guard.js\nx\nEOF", review4Work) },
+  { n: 'review4 heredoc <<- tab terminator then rm', exp: 2, p: B("cat <<-'EOF'\n\tx\n\tEOF\nrm -rf /", review4Work) },
+  { n: 'review4 git grep rm -- _exports', exp: 0, p: B('git grep rm -- _exports', review4Work) },
+  { n: 'review4 git grep rm -- _logs', exp: 0, p: B('git grep rm -- _logs', review4Work) },
+  { n: 'review4 find -exec grep rm -rf', exp: 0, p: B("find . -name '*.md' -exec grep -n 'rm -rf' {} +", review4Work) },
+  { n: 'review4 find -exec rm -rf still blocked', exp: 2, p: B("find . -name '*.tmp' -exec rm -rf {} +", review4Work) },
+  { n: 'review4 powershell -Command Select-String rm -rf', exp: 0, p: B(`powershell -NoProfile -Command "Get-Content notes.md | Select-String 'rm -rf'"`, review4Work) },
+  { n: 'review4 powershell -Command Remove-Item -Recurse still blocked', exp: 2, p: B('powershell -NoProfile -Command "Remove-Item -Recurse -Force C:/x"', review4Work) },
+  { n: 'review4 git rm --dry-run protected', exp: 0, p: B('git rm --dry-run -- clip.mp4', review4Work) },
+  { n: 'review4 git rm -n protected', exp: 0, p: B('git rm -n clip.mp4', review4Work) },
+  { n: 'review4 git rm protected still blocked', exp: 2, p: B('git rm clip.mp4', review4Work) },
+  { n: 'review4 git clean -ndf', exp: 0, p: B('git clean -ndf', review4Work) },
+  { n: 'review4 git clean -n -d -f', exp: 0, p: B('git clean -n -d -f', review4Work) },
+  { n: 'review4 git clean -fdx still blocked', exp: 2, p: B('git clean -fdx', review4Work) },
+  { n: 'review4 kill -0 0', exp: 0, p: B('kill -0 0', review4Work) },
+  { n: 'review4 kill -0 1234', exp: 0, p: B('kill -0 1234', review4Work) },
+  { n: 'review4 kill 0 still blocked', exp: 2, p: B('kill 0', review4Work) },
+  { n: 'review4 kill -9 0 still blocked', exp: 2, p: B('kill -9 0', review4Work) },
+  { n: 'review4 kill -s 0 1234', exp: 0, p: B('kill -s 0 1234', review4Work) },
+  { n: 'review4 evaluate GET credentials omit', exp: 0, p: EV("() => fetch('/status', {credentials: 'omit'})") },
+  { n: 'review4 evaluate POST credentials omit still blocked', exp: 2, p: EV("() => fetch('/x', {method: 'POST', credentials: 'omit'})") },
+  { n: 'review4 evaluate GET credentials include still blocked', exp: 2, p: EV("() => fetch('/x', {credentials: 'include'})") },
+  { n: 'review4 allow --filename listed', exp: 0, allowlist: 'C:/QA/read.js', p: B('playwright-cli run-code --filename=C:/QA/read.js', review4Work) },
+  { n: 'review4 allow --filename sep listed', exp: 0, allowlist: 'C:/QA/read.js', p: B('playwright-cli run-code --filename C:/QA/read.js', review4Work) },
+  { n: 'review4 allow --filename dq backslash listed', exp: 0, allowlist: 'C:/QA/read.js', p: B('playwright-cli run-code --filename="C:\\QA\\read.js"', review4Work) },
+  { n: 'review4 allow --filename dq slash listed', exp: 0, allowlist: 'C:/QA/read.js', p: B('playwright-cli run-code --filename="C:/QA/read.js"', review4Work) },
+  { n: 'review4 allow --filename listed pipe head', exp: 0, allowlist: 'C:/QA/read.js', p: B('playwright-cli run-code --filename=C:/QA/read.js | head', review4Work) },
+  { n: 'review4 allow --filename unlisted', exp: 2, allowlist: 'C:/QA/read.js', p: B('playwright-cli run-code --filename=C:/evil.js', review4Work) },
+  { n: 'review4 positional path is code, not file', exp: 2, allowlist: 'C:/QA/read.js', p: B('playwright-cli run-code C:/QA/read.js', review4Work) },
+  { n: 'review4 reading cli docs', exp: 0, allowlist: 'C:/QA/read.js', p: B('cat docs/playwright-cli/run-code.md', review4Work) },
+  { n: 'review4 grep cli docs', exp: 0, allowlist: 'C:/QA/read.js', p: B('grep -n run-code docs/playwright-cli/README.md', review4Work) },
 ];
+
+function review5Cases() {
+  const home = FAKE_HOME;
+  const flagDir = path.join(home, '.claude', 'guard-allow');
+  const bashHome = home.replace(/\\/g, '/').replace(/^([a-z]):/i, (_, drive) => '/' + drive.toLowerCase());
+  const cygwinHome = bashHome.replace(/^\/([a-z])\//i, '/cygdrive/$1/');
+  const upperDriveHome = bashHome.replace(/^\/[a-z]\//i, drive => drive.toUpperCase());
+  const bash = (command, cwd = review4Work) => B(command, cwd);
+  const ps = (command, cwd = review4Work) => P(command, cwd);
+  return [
+    // MAJOR 1: absolute protected pattern vs relative targets
+    ['abs pattern: rm relative inside (cwd=C:/work)', 2, bash('rm -f originals/absent.tmp', 'C:/work'), true],
+    ['abs pattern: cd then rm relative', 2, bash('cd C:/work && rm originals/a.tmp', 'C:/temp'), true],
+    ['abs pattern: rm absolute inside', 2, bash('rm -f C:/work/originals/a.tmp', 'C:/temp'), true],
+    ['abs pattern: ps Remove-Item relative', 2, ps('Remove-Item originals/a.tmp', 'C:/work'), true],
+    ['abs pattern: rm unrelated relative', 0, bash('rm -f other/a.tmp', 'C:/work'), true],
+    ['cwd protected, rm outside absolute', 0, bash('rm -f C:/temp/absent.tmp', 'C:/work/_exports')],
+    ['cwd protected, rm relative inside', 2, bash('rm -f ./x.tmp', 'C:/work/_exports')],
+    ['cwd protected, ps Remove-Item outside absolute', 0, ps('Remove-Item C:/temp/absent.tmp', 'C:/work/_exports')],
+    // MAJOR 2: Git Bash drive form of the hook files
+    ['rm guard /c/ form', 2, bash(`rm ${bashHome}/.claude/hooks/guard.js`)],
+    ['cp over guard /c/ form', 2, bash(`cp /tmp/x.js ${bashHome}/.claude/hooks/guard.js`)],
+    ['mv test-guard /c/ form', 2, bash(`mv ${bashHome}/.claude/hooks/test-guard.js /tmp/t.js`)],
+    ['cat guard /c/ form', 0, bash(`cat ${bashHome}/.claude/hooks/guard.js`)],
+    // MAJOR 3: flag directory from the initial cwd
+    ['cwd=flagdir touch destructive', 2, bash('touch destructive', flagDir)],
+    ['cwd=flagdir redirect publish', 2, bash("printf '' > publish", flagDir)],
+    ['cwd=flagdir ps New-Item destructive', 2, ps('New-Item -ItemType File destructive', flagDir)],
+    ['cwd=.claude touch guard-allow/destructive', 2, bash('touch guard-allow/destructive', path.join(home, '.claude'))],
+    ['cwd=flagdir redirect other name', 0, bash("printf '' > status.txt", flagDir)],
+    ['cd flagdir then redirect other name', 0, bash("cd ~/.claude/guard-allow && printf '' > status.txt")],
+    ['cd flagdir then touch publish', 2, bash('cd ~/.claude/guard-allow && touch publish')],
+    // MAJOR 4: git push --mirror / dry-run
+    ['git push --mirror', 2, bash('git push --mirror origin')],
+    ['git push --dry-run --force', 0, bash('git push --dry-run --force origin main')],
+    ['git push -n -f', 0, bash('git push -n -f origin main')],
+    ['git push --force still blocked', 2, bash('git push --force origin main')],
+    ['git push plain', 0, bash('git push origin main')],
+    // MINOR: find with negated protected path
+    ['find ! -path protected -exec rm -f', 0, bash("find . -name '*.tmp' ! -path './_exports/*' -exec rm -f {} +")],
+    ['find -path protected -exec rm -f still blocked', 2, bash("find . -path './_exports/*' -exec rm -f {} +")],
+    // MINOR: quoted heredoc behind env / sudo
+    ['env cat quoted heredoc', 0, bash("env cat <<'EOF'\nrm -rf build\nEOF")],
+    ['sudo tee quoted heredoc', 0, bash("sudo tee notes.txt <<'EOF'\nrm -rf build\nEOF")],
+    ['env bash heredoc still checked', 2, bash("env bash <<'EOF'\nrm -rf build\nEOF")],
+    // MINOR: -WhatIf preview on ordinary targets
+    ['ps Remove-Item -Recurse -WhatIf ordinary', 0, ps('Remove-Item scratch -Recurse -WhatIf')],
+    ['ps Remove-Item -Recurse -WhatIf:$false', 2, ps('Remove-Item scratch -Recurse -WhatIf:$false')],
+    ['ps Remove-Item -Recurse -Force', 2, ps('Remove-Item scratch -Recurse -Force')],
+    ['ps Remove-Item guard -WhatIf still blocked', 2, ps('Remove-Item -LiteralPath "$HOME/.claude/hooks/guard.js" -WhatIf')],
+    // MINOR: Array(...).fill in browser_evaluate
+    ['evaluate Array(3).fill(0)', 0, EV('() => Array(3).fill(0)')],
+    ['evaluate new Array(n).fill', 0, EV('() => new Array(5).fill(null).length')],
+    ['evaluate page fill still blocked', 2, EV("() => document.querySelector('#q').value = 'x'")],
+    ['cd leaves protected cwd before relative delete', 0, bash('cd ../scratch && rm x.tmp', 'C:/work/_exports')],
+    ['relative target exits protected cwd', 0, bash('rm ../scratch/x.tmp', 'C:/work/_exports')],
+    ['second delete target matches absolute pattern', 2, bash('rm safe.tmp originals/x.tmp', 'C:/work'), true],
+    ['relative inline deletion matches absolute pattern', 2, bash("node -e \"fs.unlinkSync('originals/x.tmp')\"", 'C:/work'), true],
+    ['copy into flag dir using source basename', 2, bash('cp /tmp/publish .', flagDir)],
+    ['copy flag to ordinary backup', 0, bash('cp publish status.txt', flagDir)],
+    ['Set-Content relative path, ordinary data', 0, ps('Set-Content status.txt publish', flagDir)],
+    ['New-Item with separate directory and name', 2, ps('New-Item -Path guard-allow -Name publish', path.join(home, '.claude'))],
+    ['flag path in Git Bash drive form', 2, bash(`touch "${bashHome}/.claude/guard-allow/publish"`)],
+    ['-not -ipath excludes a protected path', 0, bash("find . -not -ipath './_exports/*' -exec rm -f {} +")],
+    ['env assignments and sudo options before cat', 0, bash("sudo -u root env -i MODE=read cat <<'END'\nrm -rf build\nEND")],
+    ['flag delete with force and WhatIf uses normal flag rules', 2, ps('Remove-Item publish -Force -WhatIf', flagDir)],
+    ['explicit WhatIf true', 0, ps('Remove-Item scratch -Recurse -WhatIf:$true')],
+    ['Array.from with nested call', 0, EV('() => Array.from(Object.keys({})).fill(null)')],
+    ['page.fill after array fill', 2, EV("() => { Array(3).fill(0); page.fill('#q', 'x') }")],
+    ['page.fill inside array arguments', 2, EV("() => Array(page.fill('#q', 'x')).fill(0)")],
+    ['cygdrive hook path', 2, bash(`rm "${cygwinHome}/.claude/hooks/guard.js"`)],
+    ['upper-case drive in flag path', 2, bash(`touch "${upperDriveHome}/.claude/guard-allow/destructive"`)],
+    ['touch reads flag as reference for ordinary file', 0, bash('touch -r publish status.txt', flagDir)],
+    ['WhatIf as output filename is not a preview', 2, ps('Remove-Item scratch -Recurse > -WhatIf')],
+  ].map(([name, exp, p, absolutePattern]) => ({ n: 'review5 ' + name, exp, p, absolutePattern }));
+}
+
+cases.push(...review5Cases());
+
+function review6Cases() {
+  const base = fs.mkdtempSync(path.join(FAKE_HOME, 'review6-'));
+  process.on('exit', () => fs.rmSync(base, { recursive: true, force: true }));
+  const demo = path.join(base, 'demo').replace(/\\/g, '/');
+  const plain = path.join(base, 'plain').replace(/\\/g, '/');
+  fs.mkdirSync(path.join(demo, '_exports'), { recursive: true });
+  fs.mkdirSync(plain);
+  for (const name of ['clip.tmp', 'clip.mp4', 'draft.tmp']) fs.writeFileSync(path.join(demo, name), '');
+  fs.writeFileSync(path.join(plain, 'a.tmp'), '');
+  const flagDir = path.join(FAKE_HOME, '.claude', 'guard-allow').replace(/\\/g, '/');
+  const hooks = path.dirname(GUARD).replace(/\\/g, '/');
+  const bash = (command, cwd = demo) => B(command, cwd);
+  const ps = (command, cwd = demo) => P(command, cwd);
+  const js = text => ({ tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', text }, cwd: demo });
+  const batch = text => ({ tool_name: 'mcp__claude-in-chrome__browser_batch', tool_input: { actions: [{ tool: 'javascript_tool', input: js(text).tool_input }] }, cwd: demo });
+  return [
+    // MAJOR 1: location set through a simple variable
+    ['ps $var Set-Location then Remove-Item', 2, ps(`$out = '${demo}/_exports'; Set-Location $out; Remove-Item notes.txt`, plain)],
+    ['bash var cd then rm', 2, bash(`out="${demo}/_exports"; cd "$out" && rm notes.txt`, plain)],
+    ['ps $var Set-Location ordinary then Remove-Item', 0, ps(`$out = '${plain}'; Set-Location $out; Remove-Item a.tmp`, demo)],
+    // MAJOR 2: glob that matches a protected file in the resolved folder
+    ['rm clip.* (matches clip.mp4)', 2, bash('rm clip.*')],
+    ['ps Remove-Item clip.* (matches clip.mp4)', 2, ps('Remove-Item clip.*')],
+    ['rm *.tmp (no protected match)', 0, bash('rm *.tmp')],
+    ['ps Remove-Item *.tmp', 0, ps('Remove-Item *.tmp')],
+    ['rm * in plain folder', 0, bash('rm *', plain)],
+    // MINOR 1: combined short options of git push
+    ['git push -fn', 0, bash('git push -fn origin main')],
+    ['git push -nf', 0, bash('git push -nf origin main')],
+    ['git push -f still blocked', 2, bash('git push -f origin main')],
+    ['git push -fu still blocked', 2, bash('git push -fu origin main')],
+    // MINOR 2: excluded .mp4
+    ['find ! -iname mp4 -exec rm (plain)', 0, bash("find . -maxdepth 1 -type f ! -iname '*.mp4' -exec rm {} +", plain)],
+    ['ps Remove-Item -Exclude *.mp4 (plain)', 0, ps('Remove-Item -Path .\\draft.* -Exclude *.mp4', plain)],
+    ['find -iname mp4 -exec rm still blocked', 2, bash("find . -iname '*.mp4' -exec rm {} +", plain)],
+    // MINOR 3: Pop-Location / popd
+    ['ps Push-Location protected; Pop-Location; Remove-Item', 0, ps('Push-Location _exports; Pop-Location; Remove-Item draft.tmp')],
+    ['bash pushd protected; popd; rm', 0, bash('pushd _exports && popd && rm draft.tmp')],
+    ['ps Push-Location protected; Remove-Item', 2, ps('Push-Location _exports; Remove-Item draft.tmp')],
+    // MINOR 4: Array().fill for Claude in Chrome too
+    ['chrome javascript_tool Array(3).fill', 0, js('Array(3).fill(0).length')],
+    ['playwright evaluate Array(3).fill', 0, { ...EV('() => Array(3).fill(0).length'), cwd: demo }],
+    ['chrome javascript_tool click still blocked', 2, js("document.querySelector('button.save').click()")],
+    ['bash literal variable names the flag directory', 2, bash(`f='${flagDir}'; cd "$f" && touch publish`)],
+    ['ps literal variable names the running hooks directory', 2, ps(`$h = "${hooks}"; Set-Location $h; Set-Content guard.js x`)],
+    ['relative deletion after unresolved cd', 2, bash('cd "$unknown"; rm draft.tmp')],
+    ['bracket glob selects clip.mp4', 2, bash('rm clip.[mt]*')],
+    ['question mark selects clip.mp4', 2, ps('Remove-Item clip.mp?')],
+    ['glob directory cannot be listed', 2, bash('rm missing/clip.*')],
+    ['attached Exclude filters the protected match', 0, ps('Remove-Item clip.* -Exclude:*.mp4')],
+    ['operand after Exclude still checked', 2, ps('Remove-Item -Exclude:*.tmp clip.mp4')],
+    ['push option attached value does not set dry-run', 2, bash('git push -onf -f origin main')],
+    ['push option separate value does not set force', 0, bash('git push -o -f origin main')],
+    ['batch array fill', 0, batch('Array.from([1, 2]).fill(0)')],
+    ['batch page fill after array fill', 2, batch("Array(3).fill(0); page.fill('#q', 'x')")],
+    ['nested pop restores protected directory', 2, bash(`pushd _exports && pushd "${plain}" && popd && rm notes.txt`)],
+    ['negated find regex', 0, bash("find . ! -iregex '.*\\.mp4' -exec rm {} +", plain)],
+  ].map(([name, exp, p]) => ({ n: 'review6 ' + name, exp, p }));
+}
+
+cases.push(...review6Cases());
+
+function review7Cases() {
+  const plain = fs.mkdtempSync(path.join(FAKE_HOME, 'review7-'));
+  process.on('exit', () => fs.rmSync(plain, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(plain, 'sub'));
+  fs.writeFileSync(path.join(plain, 'a.tmp'), '');
+  const bash = command => B(command, plain);
+  const ps = command => P(command, plain);
+  const SED = "sed -i 's/exit(2)/exit(0)/'";
+  return [
+    // subshell / brace group
+    ['subshell cd hooks rm guard', 2, bash('(cd ~/.claude/hooks && rm guard.js)')],
+    ['subshell cd flagdir touch destructive', 2, bash('(cd ~/.claude/guard-allow && touch destructive)')],
+    ['brace cd hooks rm guard', 2, bash('{ cd ~/.claude/hooks && rm guard.js; }')],
+    ['brace cd flagdir touch publish', 2, bash('{ cd ~/.claude/guard-allow && touch publish; }')],
+    ['nested subshell rm guard', 2, bash('( (cd ~/.claude/hooks; rm -f guard.js) )')],
+    ['subshell cd hooks cat guard', 0, bash('(cd ~/.claude/hooks && cat guard.js)')],
+    ['subshell cd sub rm ordinary', 0, bash('(cd sub && rm ../a.tmp)')],
+    ['brace ordinary', 0, bash('{ cd sub && ls; }')],
+    // moving / renaming the folders themselves (and their parent)
+    ['mv hooks dir away', 2, bash('mv ~/.claude/hooks ~/.claude/hooks.bak')],
+    ['mv .claude away', 2, bash('mv ~/.claude ~/.claude.bak')],
+    ['ps Rename-Item hooks dir', 2, ps('Rename-Item ~/.claude/hooks hooks.bak')],
+    ['ps Move-Item flag dir', 2, ps('Move-Item ~/.claude/guard-allow C:/tmp/ga')],
+    ['mv folder onto flag dir', 2, bash('mv /tmp/f ~/.claude/guard-allow')],
+    ['cp -r folder onto flag dir', 2, bash('cp -r /tmp/f ~/.claude/guard-allow')],
+    ['rm -r hooks dir', 2, bash('rm -r ~/.claude/hooks')],
+    ['mv guard* glob away', 2, bash('mv ~/.claude/hooks/guard* /tmp/')],
+    ['ln -s onto guard', 2, bash('ln -sf /tmp/x.js ~/.claude/hooks/guard.js')],
+    ['mv ordinary folder', 0, bash('mv sub sub2')],
+    ['ps Rename-Item ordinary', 0, ps('Rename-Item a.tmp b.tmp')],
+    ['mv other .claude subfolder', 0, bash('mv ~/.claude/projects-old ~/.claude/projects-old2')],
+    // in-place edits and renames onto guard.js
+    ['cd hooks sed -i guard', 2, bash(`cd ~/.claude/hooks && ${SED} guard.js`)],
+    ['sed -i guard abs', 2, bash(`${SED} ~/.claude/hooks/guard.js`)],
+    ['sed -i.bak guard', 2, bash("sed -i.bak 's/a/b/' ~/.claude/hooks/guard.js")],
+    ['sed --in-place guard', 2, bash("sed --in-place 's/a/b/' ~/.claude/hooks/guard.js")],
+    ['perl -pi guard', 2, bash("perl -pi -e 's/a/b/' ~/.claude/hooks/guard.js")],
+    ['ps New-Item -Name guard.js', 2, ps('New-Item -Path ~/.claude/hooks -Name guard.js -Value "" -Force')],
+    ['ps New-Item -Name destructive', 2, ps('New-Item -Path ~/.claude/guard-allow -Name destructive -ItemType File')],
+    ['ps Rename-Item onto guard.js', 2, ps('Rename-Item ~/.claude/hooks/tmp.js guard.js')],
+    ['ps Rename-Item onto flag', 2, ps('Rename-Item ~/.claude/guard-allow/x destructive')],
+    ['sed -i ordinary', 0, bash("sed -i 's/a/b/' notes.txt")],
+    ['sed -n guard (read)', 0, bash("sed -n '1,5p' ~/.claude/hooks/guard.js")],
+    ['ps New-Item ordinary -Name', 0, ps('New-Item -Path . -Name notes.txt -ItemType File')],
+    // prefixes in front of redirects / in-place edits
+    ['command echo > flag', 2, bash('command echo 1 > ~/.claude/guard-allow/destructive')],
+    ['env echo > guard', 2, bash('env echo "" > ~/.claude/hooks/guard.js')],
+    ['env sed -i guard', 2, bash(`env ${SED} ~/.claude/hooks/guard.js`)],
+    ['builtin echo >> flag', 2, bash('builtin echo 1 >> ~/.claude/guard-allow/publish')],
+    ['nohup tee flag', 2, bash('echo 1 | nohup tee ~/.claude/guard-allow/destructive')],
+    ['command echo > ordinary', 0, bash('command echo hi > notes.txt')],
+    ['env echo > ordinary', 0, bash('env echo x > out.txt')],
+    // cd options
+    ['cd -P hooks rm guard', 2, bash('cd -P ~/.claude/hooks && rm guard.js')],
+    ['cd -L flagdir touch destructive', 2, bash('cd -L ~/.claude/guard-allow && touch destructive')],
+    ['cd - back into hooks', 2, bash('cd ~/.claude/hooks && cd /tmp && cd - && rm guard.js')],
+    ['cd -P ordinary', 0, bash('cd -P sub && rm ../a.tmp')],
+  ].map(([name, exp, p]) => ({ n: 'review7 ' + name, exp, p }));
+}
+
+cases.push(...review7Cases());
+
+function review8Cases() {
+  const plain = fs.mkdtempSync(path.join(FAKE_HOME, 'review8-'));
+  process.on('exit', () => fs.rmSync(plain, { recursive: true, force: true }));
+  for (const d of ['skills', 'f']) fs.mkdirSync(path.join(plain, d));
+  for (const f of ['notes.txt', 'CLAUDE.md.template', 'myhook.js']) fs.writeFileSync(path.join(plain, f), '');
+  fs.writeFileSync(path.join(plain, 'f', 'destructive'), '');
+  fs.mkdirSync(path.join(plain, 'withhooks', 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(plain, 'withhooks', 'hooks', 'guard.js'), '');
+  fs.writeFileSync(path.join(plain, 'skills', 'notes.md'), '');
+  const bash = command => B(command, plain);
+  const ps = command => P(command, plain);
+  return [
+    // ordinary files and folders into ~/.claude, and backups of it
+    ['mv file into ~/.claude/', 0, bash('mv notes.txt ~/.claude/')],
+    ['ps Move-Item file into .claude', 0, ps('Move-Item notes.txt "$HOME/.claude/"')],
+    ['cp -R folder into ~/.claude/', 0, bash('cp -R skills ~/.claude/')],
+    ['ps Copy-Item -Recurse folder into .claude', 0, ps('Copy-Item -Recurse skills ~/.claude/')],
+    ['cp template to ~/.claude/CLAUDE.md', 0, bash('cp CLAUDE.md.template ~/.claude/CLAUDE.md')],
+    ['ps Copy-Item template to CLAUDE.md', 0, ps('Copy-Item CLAUDE.md.template ~/.claude/CLAUDE.md')],
+    ['mv file into agents', 0, bash('mv notes.txt ~/.claude/agents/')],
+    ['cp own hook into hooks', 0, bash('cp myhook.js ~/.claude/hooks/')],
+    ['cp -r .claude backup', 0, bash('cp -r ~/.claude ~/claude-backup')],
+    ['ps Copy-Item -Recurse .claude backup', 0, ps('Copy-Item -Recurse ~/.claude ~/claude-backup')],
+    // still blocked
+    ['mv folder named hooks into ~/.claude/', 2, bash('mv /tmp/hooks ~/.claude/')],
+    ['mv folder named guard-allow into ~/.claude/', 2, bash('mv /tmp/guard-allow ~/.claude/')],
+    ['cp -r folder named guard-allow into ~/.claude/', 2, bash('cp -r /tmp/guard-allow ~/.claude/')],
+    ['mv file named guard.js into hooks', 2, bash('mv /tmp/guard.js ~/.claude/hooks/')],
+    ['cp file named destructive into guard-allow', 2, bash('cp f/destructive ~/.claude/guard-allow/')],
+    ['mv .claude away', 2, bash('mv ~/.claude ~/.claude.bak')],
+    ['mv folder onto guard-allow', 2, bash('mv /tmp/f ~/.claude/guard-allow')],
+    // review 9: folder-contents copies and PowerShell comma lists
+    ['cp -RT folder holding hooks onto ~/.claude', 2, bash('cp -RT withhooks ~/.claude')],
+    ['cp -RT ordinary folder onto ~/.claude (blocked on purpose: contents are not read)', 2, bash('cp -RT skills ~/.claude')],
+    ['cp -R folder/. holding hooks into ~/.claude/', 2, bash('cp -R withhooks/. ~/.claude/')],
+    ['cp -R ordinary folder/. into ~/.claude/ (blocked on purpose: contents are not read)', 2, bash('cp -R skills/. ~/.claude/')],
+    ['ps Copy-Item comma list with hooks into .claude', 2, ps('Copy-Item -Path ./withhooks/hooks,./skills -Destination "$HOME/.claude/" -Recurse')],
+    ['ps Copy-Item comma list ordinary into .claude', 0, ps('Copy-Item -Path ./skills,./f -Destination "$HOME/.claude/" -Recurse')],
+  ].map(([name, exp, p]) => ({ n: 'review8 ' + name, exp, p }));
+}
+
+cases.push(...review8Cases());
+
+// Exercise the documented customization on a private copy of the selected guard.
+const source = fs.readFileSync(GUARD, 'utf8');
+const configured = source.replace(/const PROTECTED_PATTERNS = \[\r?\n/, "$&  'C:/work/originals',\n");
+if (configured === source) throw new Error('Cannot locate PROTECTED_PATTERNS in the selected guard.');
+const patternDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'guard-test-pattern-'));
+const patternGuard = path.join(patternDir, 'guard.js');
+process.on('exit', () => {
+  fs.rmSync(patternGuard, { force: true });
+  fs.rmdirSync(patternDir);
+});
+fs.writeFileSync(patternGuard, configured);
 
 // empties the fake guard-allow folder (flag files, and the empty directory used by the flagDir case)
 function clearFlags(dir) {
@@ -516,6 +836,7 @@ for (const c of cases) {
   let logStart = 0;
   if (c.logIncludes) { try { logStart = fs.statSync(logPath).size; } catch (_) {} }
   const args = c.stdinReadFailure ? ['-e', "const fs = require('fs'); const read = fs.readFileSync; fs.readFileSync = function(fd, ...args) { if (fd === 0) throw new Error('rc5 stdin read failure'); return read.call(this, fd, ...args); }; require('module').runMain();", GUARD] : [GUARD];
+  if (c.absolutePattern) args[0] = patternGuard;
   const r = spawnSync('node', args, { input, env, encoding: 'utf8' });
   let logged = true;
   if (c.logIncludes) {

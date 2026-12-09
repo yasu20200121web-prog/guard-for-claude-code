@@ -109,7 +109,7 @@ function allow() { process.exit(0); }
 // ---- destructive command patterns (Bash / PowerShell) ----
 // git rm --cached only untracks, so it is removed before the delete rules run. Any other git rm deletes files.
 const GIT_UNTRACK = /\bgit\b[^\n;|&]*\srm\b[^\n;|&]*\s--cached\b[^\n;|&]*/gi;
-function isDestructiveCommand(cmd, cwd) {
+function isDestructiveCommand(cmd, cwd, mode = 'bash', selection = '', checkPaths = true) {
   const c = String(cmd || '').replace(GIT_UNTRACK, 'git-untrack');
   if (!c) return null;
   // rm with both -r and -f (any order / combined)
@@ -128,10 +128,7 @@ function isDestructiveCommand(cmd, cwd) {
   if (/\b(rmSync|rmdirSync|rm|rmdir)\s*\([^\n;]*\brecursive\s*:\s*true/i.test(c)) return 'fs.rm/rmSync/rmdirSync with recursive:true';
   if (/\bshutil\.rmtree\b|\brimraf\b/i.test(c)) return 'shutil.rmtree / rimraf (recursive delete)';
   if (/\[(System\.)?IO\.Directory\]::Delete\s*\([^\n;]*\$true/i.test(c)) return '[IO.Directory]::Delete(..., $true) (recursive delete)';
-  // deletion touching protected assets
-  // cwd comes from the hook input: `rm a.png` inside a protected folder has no protected word in its text.
-  if (/\b(Remove-Item|ri|rm|rd|rmdir|del|erase|unlink|unlinkSync|rmSync|rmdirSync|Clear-Content|Clear-Item)\b|\bos\.(remove|removedirs)\b|\bFile\.delete\b|\[(System\.)?IO\.File\]::Delete\b/i.test(c) &&
-      PROTECTED_RE && (PROTECTED_RE.test(c) || (cwd && PROTECTED_RE.test(cwd)))) return 'delete touching protected asset (PROTECTED_PATTERNS)';
+  if (checkPaths && touchesProtected(c, mode, cwd, selection)) return 'delete touching protected asset (PROTECTED_PATTERNS)';
   // git destructive
   const gitHit = destructiveGit(c);
   if (gitHit) return gitHit;
@@ -242,7 +239,7 @@ const SPAWN_API = /child_process|execSync|spawnSync|spawn\s*\(|exec\s*\(|execFil
 const DELETE_API = /\b(rmSync|rmdirSync|rm|rmdir)\s*\(|shutil\.rmtree|\brimraf\b|\bunlink(Sync)?\b|\bos\.(remove|removedirs)\b|\bFile\.delete\b/i;
 // verbs that set the context of the next statement (working directory, variables): included when the
 // statements of one command are judged together, so `cd D:/work/_exports && rm a.png` still counts.
-const CONTEXT_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location', 'export', 'declare', 'local', 'readonly', 'typeset', 'set', 'set-variable', 'sv']);
+const CONTEXT_VERBS = new Set(['cd', 'chdir', 'pushd', 'popd', 'set-location', 'sl', 'push-location', 'pop-location', 'export', 'declare', 'local', 'readonly', 'typeset', 'set', 'set-variable', 'sv']);
 
 function normalizeWord(tok) {
   let t = String(tok || '').trim();
@@ -268,24 +265,29 @@ function joinContinuations(s, mode) {
   return mode === 'ps' ? String(s).replace(/`\n[\t ]*/g, ' ') : String(s).replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1');
 }
 
-function shellTokens(text, mode) {
+function shellTokens(text, mode, splitCommas = false) {
   const s = String(text);
   const out = [];
   const esc = mode === 'ps' ? '`' : '\\';
   let i = 0;
   while (i < s.length) {
-    if (/\s/.test(s[i])) { i++; continue; }
+    if (/\s/.test(s[i]) || (splitCommas && s[i] === ',')) { i++; continue; }
     if (/[|;&{}]/.test(s[i])) { out.push({ value: s[i], raw: s[i], start: i, end: ++i }); continue; }
     const start = i;
     let value = '', quoted = false;
-    while (i < s.length && !/[\s|;&{}]/.test(s[i])) {
+    while (i < s.length && !/[\s|;&{}]/.test(s[i]) && !(splitCommas && s[i] === ',')) {
       // bash removes backslash-newline entirely (the word continues on the next line)
       if (s[i] === esc && i + 1 < s.length) { if (!(mode !== 'ps' && s[i + 1] === '\n')) value += s[i + 1]; i += 2; continue; }
       if (s[i] === "'" || s[i] === '"') {
         const q = s[i++];
         quoted = true;
         while (i < s.length) {
-          if (s[i] === esc && q === '"' && i + 1 < s.length) { value += s[i + 1]; i += 2; continue; }
+          if (s[i] === esc && q === '"' && i + 1 < s.length &&
+              (mode === 'ps' || /[$\x60"\\\n]/.test(s[i + 1]))) {
+            if (mode === 'ps' || s[i + 1] !== '\n') value += s[i + 1];
+            i += 2;
+            continue;
+          }
           if (mode === 'ps' && s[i] === q && s[i + 1] === q) { value += q; i += 2; continue; }
           if (s[i] === q) { i++; break; }
           value += s[i++];
@@ -323,11 +325,34 @@ function destructiveGit(c) {
     const sub = args[at].toLowerCase();
     const end = args.indexOf('--', at + 1);
     const opts = args.slice(at + 1, end < 0 ? args.length : end);
+    if (sub === 'push') {
+      // Options with values can consume a word that looks like another switch.
+      let dryRun = false, force = false, mirror = false;
+      const refspecs = end < 0 ? [] : args.slice(end + 1);
+      for (let i = 0; i < opts.length; i++) {
+        const opt = opts[i];
+        if (/^--(?:push-option|repo|receive-pack|exec)$/.test(opt)) { i++; continue; }
+        if (opt === '--dry-run') dryRun = true;
+        else if (opt === '--mirror') mirror = true;
+        else if (/^--fo(?:r(?:c(?:e)?)?)?(?:=|$|[^\w=-])|^--force-with-lease(?:=|$|[^\w=-])/i.test(opt)) force = true;
+        else if (/^-[a-zA-Z]/.test(opt)) {
+          for (let j = 1; j < opt.length && /[a-zA-Z]/.test(opt[j]); j++) {
+            if (opt[j] === 'o') {
+              if (j + 1 === opt.length) i++;
+              break;
+            }
+            if (opt[j] === 'n') dryRun = true;
+            if (opt[j] === 'f') force = true;
+          }
+        } else if (!opt.startsWith('-')) refspecs.push(opt);
+      }
+      if (dryRun) continue;
+      if (mirror) return 'git push --mirror';
+      if (force) return 'git push --force';
+      if (refspecs.some(t => /^\+[^\s+]/.test(t))) return 'git push +refspec (force)';
+    }
     // Embedded code can leave closing punctuation (and subsequent code) in an option token.
     if (sub === 'reset' && opts.some(t => /^--ha(?:rd?)?(?:=|$|[^\w=-])/i.test(t))) return 'git reset --hard';
-    if (sub === 'push' && opts.some(t => /^--fo(?:r(?:c(?:e)?)?)?(?:=|$|[^\w=-])/i.test(t) || /^--force-with-lease(?:=|$|[^\w=-])/i.test(t) || /^-[a-z]*f[a-z]*(?:$|[^\w=-])/i.test(t))) return 'git push --force';
-    // A leading '+' on a refspec force-pushes that ref (git push origin +main), also after `--`.
-    if (sub === 'push' && args.slice(at + 1).some(t => /^\+[^\s+]/.test(t))) return 'git push +refspec (force)';
     if (sub === 'clean' && opts.some(t => /^-[a-z]*f[a-z]*(?:$|[^\w=-])/i.test(t) || /^--fo(?:r(?:c(?:e)?)?)?(?:$|[^\w=-])/i.test(t))) return 'git clean -f';
     if (sub === 'branch' && opts.some(t => /^-[a-zA-Z]*D[a-zA-Z]*(?:$|[^\w=-])/.test(t))) return 'git branch -D (force delete)';
     if (sub === 'branch' && opts.some(t => /^--del(?:e(?:t(?:e)?)?)?(?:$|[^\w=-])/.test(t) || /^-[a-zA-Z]*d[a-zA-Z]*(?:$|[^\w=-])/.test(t)) &&
@@ -360,7 +385,7 @@ function collectQuotedSubst(qs, extra, mode) {
 // top=false: split at ; & && || newlines AND at ( ) $( ` -- the pieces whose command word is checked.
 // top=true : split only at the top level, so a statement keeps its sub-expressions
 //            (`Remove-Item -Path (Join-Path $d 'x') -Recurse -Force` stays one statement).
-function splitStatements(text, mode, top) {
+function splitStatements(text, mode, top, headersOnly = false, pathGroups = false) {
   const s = String(text);
   const out = [];
   let cur = '';
@@ -372,6 +397,7 @@ function splitStatements(text, mode, top) {
   let depth = 0;
   let hashDepth = 0;
   let btick = false;
+  let leadingSubshell = false, braceGroups = 0;
 
   function flush() { if (cur.trim()) out.push(cur); cur = ''; }
   function consumeHeredocBodies() {
@@ -384,21 +410,28 @@ function splitStatements(text, mode, top) {
         const line = s.slice(i, eol);
         i = eol + 1;
         const cmp = h.strip ? line.replace(/^\t+/, '') : line;
-        if (cmp.trim() === h.delim) { closed = true; break; }
+        if (cmp === h.delim) { closed = true; break; }
         body += line + '\n';
       }
       if (!top && !h.quoted) collectQuotedSubst('"' + body + '"', extra, mode);
-      // Quoted stdin for a direct git commit is message data. Mask it before the second
-      // split/sanitize pass flattens it into arguments; retain executing wrappers/substitutions.
-      const tokens = shellTokens(cur, mode);
-      const gitArgs = tokens.slice(1).map(t => t.value);
-      const gitMessage = top && h.quoted && h.topLevel &&
-        stageVerbs(cur, mode).join('|') === 'git' &&
-        normalizeWord(tokens[0] && tokens[0].value) === 'git' &&
-        gitArgs[gitSubcommandIndex(gitArgs)] === 'commit';
+      // Literal stdin is data unless it is supplied to a shell, interpreter or executing wrapper.
+      if (headersOnly) continue;
+      const readsCode = pipeStages(cur, mode).some(stage => {
+        const verb = stageVerbs(stage, mode)[0];
+        if (verb === 'env' || verb === 'sudo') {
+          const tokens = shellTokens(stage, mode);
+          const child = tokens[executableIndex(tokens)];
+          // Unknown option forms may carry an executable payload. Only discard stdin
+          // when the unwrapped command is a known data consumer.
+          if (!child) return true;
+          const name = normalizeWord(child.value);
+          return name !== 'cat' && name !== 'tee' && !DATA_VERBS.has(name);
+        }
+        return WRAPPERS.has(verb) || SCRIPT_INTERPS.has(verb);
+      });
       // Keep the terminator line: a later re-split of this statement must see the heredoc end here and
       // not swallow the statements that follow it.
-      cur += '\n' + (gitMessage ? '' : body) + (closed ? h.delim + '\n' : '');
+      cur += '\n' + (h.quoted && !readsCode ? '' : body) + (closed ? h.delim + '\n' : '');
     }
   }
 
@@ -445,7 +478,7 @@ function splitStatements(text, mode, top) {
       // The delimiter is a whole shell word (EOF-1, 'END MARK', \EOF). Any quoting makes the body literal.
       const m = /^<<(-)?[ \t]*(?:\\([^\s;&|<>()]+)|(['"])([^\n]*?)\3|([A-Za-z_][^\s'";&|<>()]*))/.exec(s.slice(i));
       if (m) {
-        pendingHeredocs.push({ delim: m[2] || m[4] || m[5], strip: !!m[1], quoted: !!(m[2] || m[3]), topLevel: depth === 0 && !btick, owner: out.length });
+        pendingHeredocs.push({ delim: m[2] || m[4] || m[5], strip: !!m[1], quoted: !!(m[2] || m[3]), owner: out.length });
         cur += m[0];
         i += m[0].length;
         continue;
@@ -463,14 +496,33 @@ function splitStatements(text, mode, top) {
         continue;
       }
       if (two === '$(') { cur += two; depth++; i += 2; continue; }
-      if (ch === '(') { cur += ch; depth++; i++; continue; }
-      if (ch === ')') { cur += ch; if (depth > 0) depth--; i++; continue; }
+      if (ch === '(') {
+        if (!depth) leadingSubshell = pathGroups && !btick && !cur.trim();
+        cur += ch; depth++; i++; continue;
+      }
+      if (ch === ')') {
+        if (depth > 0 && --depth === 0 && leadingSubshell) {
+          leadingSubshell = false;
+          if (/^[ \t]*(?:$|[\n;&|#]|\d*[<>])/.test(s.slice(i + 1))) {
+            out.push({ subshell: cur.trimStart().slice(1) });
+            cur = ''; i++; continue;
+          }
+        }
+        cur += ch; i++; continue;
+      }
       if (ch === '`') { cur += ch; btick = !btick; i++; continue; } // bash command substitution (in ps, ` is the escape)
       if (depth > 0 || btick) {
         cur += ch;
         i++;
         if (ch === '\n' && pendingHeredocs.length) consumeHeredocBodies();
         continue;
+      }
+      // A leading brace group shares this shell's location and assignments.
+      // Braces in arguments, substitutions and pipeline script blocks stay attached.
+      if (pathGroups && (ch === '{' || ch === '}') && !cur.trim() &&
+          (!s[i + 1] || /[\s;&|<>]/.test(s[i + 1])) && (ch === '{' || braceGroups)) {
+        braceGroups += ch === '{' ? 1 : -1;
+        i++; continue;
       }
     }
     if (ch === '\n') {
@@ -551,7 +603,7 @@ function pipeStages(stmt, mode) {
   const stages = [];
   let start = 0;
   for (const t of shellTokens(stmt, mode)) {
-    if (t.value === '|' && t.raw === '|') { stages.push(stmt.slice(start, t.start)); start = t.end; }
+    if (t.raw === '|' && stmt[t.start - 1] !== '>') { stages.push(stmt.slice(start, t.start)); start = t.end; }
   }
   stages.push(stmt.slice(start));
   return stages;
@@ -575,7 +627,8 @@ function statementQualifies(stmt, mode, verbSet) {
   if (pipeStages(stmt, mode).some(st => liveWrapper(st, mode))) return true;
   for (const v of verbs) {
     if (verbSet.has(v)) return true;
-    if (verbSet === FLAG_VERBS && v === 'sed' && /\s-[a-zA-Z]*i\b/.test(stmt)) return true;
+    if (verbSet === FLAG_VERBS && HOOK_MUTATORS.has(v)) return true;
+    if (verbSet === FLAG_VERBS && (v === 'sed' || v === 'perl')) return true;
     if (SCRIPT_INTERPS.has(v) && (SPAWN_API.test(stmt) || DELETE_API.test(stmt))) return true;
     if (verbSet === FLAG_VERBS && SCRIPT_INTERPS.has(v) && FLAG_API.test(stmt)) return true;
     if (verbSet === FLAG_VERBS && /^\[(system\.)?io\.file\]::(writeall|appendall|create|copy|move|openwrite)/.test(v)) return true;
@@ -607,17 +660,17 @@ function sanitizeGit(stmt, mode) {
       // Global options are context, not subcommands. Keep option tokens for the destructive rule,
       // including quoted flags, but mask quoted messages, patterns and ordinary path arguments.
       const sub = String(args[at]).toLowerCase();
+      if (sub === 'rm') return stage; // Preserve path quoting and the location of global -C options.
       const globals = ts.slice(first + 1, first + 1 + at).map(t => t.raw);
       const rest = ts.slice(first + 1 + at).map((t, i) => {
         if (i === 0) return t.value;
         if (!t.quoted) return t.value.startsWith('-') ? t.value : t.raw;
         if (/^--?[A-Za-z][\w-]*(?:=\S*)?$/.test(t.value)) return t.value; // "--force" is still a flag
         if (sub === 'push' && t.value.startsWith('+')) return t.value;     // "+main" is still a force push
-        if (sub === 'rm') return t.value;                                  // a quoted path is still the target
         return '""';
       });
-      // Globals go last: the rules read 'git rm' as one word, and -C's value still counts as the target path.
-      return ['git', ...rest, ...globals].join(' ');
+      // Put the subcommand first for the command-position rules.
+      return (sub === 'push' ? ['git', ...rest] : ['git', ...rest, ...globals]).join(' ');
     }
     let result = '', pos = 0;
     for (let i = first + 1; i < ts.length; i++) {
@@ -635,7 +688,7 @@ function isContextStatement(stmt, mode) {
   const first = shellTokens(t, mode).find(tok => tok.value.trim());
   const w = normalizeWord(first && first.value);
   if (CONTEXT_VERBS.has(w)) return true;
-  if (/^[A-Za-z_]\w*=("[^"]*"|'[^']*'|\S*)\s*$/.test(t)) return true; // bash: NAME=value
+  if (/^[A-Za-z_]\w*\+?=/.test(t) && (first.end === t.length || /^\S+$/.test(t))) return true; // bash: NAME=value
   return /^\$[\w:.]+\s*[-+*\/]?=/.test(t);                              // PowerShell: $name = value
 }
 
@@ -643,13 +696,82 @@ function isContextStatement(stmt, mode) {
 // fallback=true means scoping failed and the legacy whole-text result is being returned instead.
 // alsoJudge: extra statements to judge together with the dangerous ones (e.g. `$p.Kill()`).
 function shellPayload(st, mode) {
-  const ts = shellTokens(st.trim(), mode);
-  if (ts.length < 3 || !ts[2].quoted || ts.some(t => /^[|;&]$/.test(t.value))) return null;
+  const ts = shellTokens(withoutOutputRedirects(st, mode).trim(), mode);
+  if (ts.length < 3 || ts.some(t => /^[|;&]$/.test(t.raw))) return null;
+  if (/^(powershell|pwsh)$/.test(normalizeWord(ts[0].value))) {
+    const i = ts.findIndex(t => /^-(command|c)$/i.test(t.value));
+    if (i > 0 && i === ts.length - 2 && ts[i + 1].quoted) return { text: ts[i + 1].value, mode: 'ps' };
+    return null;
+  }
+  if (!ts[2].quoted) return null;
   if (!/^(bash|sh|zsh|dash|ksh)$/.test(normalizeWord(ts[0].value))) return null;
   if (!/^-[a-z]*c$/.test(ts[1].value)) return null;
   // Extra arguments become $0, $1...: a payload that uses them is not judged on its text alone.
   if (ts.length > 3 && /\$(?:[0-9@*]|\{[0-9@*])/.test(ts[2].value)) return null;
-  return ts[2].value;
+  return { text: ts[2].value, mode: 'bash' };
+}
+
+// find passes each -exec argument directly to the child. Preserve its original quoting
+// for the next scoping pass and keep -delete as a separate action of find itself.
+function findActions(stage, mode) {
+  const ts = shellTokens(stage, mode);
+  const first = executableIndex(ts);
+  if (!ts[first] || normalizeWord(ts[first].value) !== 'find') return null;
+  const commands = [], selection = [];
+  let from = 0;
+  for (let i = first + 1; i < ts.length; i++) {
+    const arg = ts[i].value;
+    if (/^(?:!|-not)$/.test(arg) && ts[i + 1] && /^-i?(?:path|name|wholename|regex)$/.test(ts[i + 1].value) && ts[i + 2]) {
+      selection.push(stage.slice(from, ts[i].start));
+      from = ts[i + 2].end;
+      i += 2;
+      continue;
+    }
+    if (/^-(?:i?(?:name|path|regex|wholename)|type|user|group|size)$/.test(arg)) { i++; continue; }
+    if (!/^-(?:exec|execdir|ok|okdir)$/.test(arg) || !ts[i + 1]) continue;
+    selection.push(stage.slice(from, ts[i].start));
+    const start = ts[++i].start;
+    while (i < ts.length && ts[i].value !== ';' && !(ts[i].value === '+' && ts[i - 1].value === '}')) i++;
+    commands.push(stage.slice(start, ts[i] ? ts[i].start : stage.length));
+    from = ts[i] ? ts[i].end : stage.length;
+  }
+  if (!commands.length && !from) return null;
+  selection.push(stage.slice(from));
+  return { commands, selection: selection.join(' ') };
+}
+
+function readOnlyStage(stage, mode, verbSet, cwd) {
+  const ts = shellTokens(withoutOutputRedirects(stage, mode), mode);
+  const first = executableIndex(ts);
+  if (!ts[first]) return false;
+  const verb = normalizeWord(ts[first].value);
+  const args = ts.slice(first + 1).map(t => t.value);
+  if (mode === 'ps' && verbSet === DESTRUCTIVE_VERBS && PS_DELETE.has(verb) &&
+      !/\.(?:exe|cmd|bat|ps1)$/i.test(ts[first].value)) {
+    const stop = ts.findIndex((t, i) => i > first && /^(?:--|--%)$/.test(t.raw));
+    const switches = ts.slice(first + 1, stop < 0 ? ts.length : stop).filter(t => !t.quoted).map(t => t.value);
+    const paths = shellTokens(withoutOutputRedirects(stage, mode), mode, true).slice(first + 1);
+    return switches.some(a => /^-whatif(?::\$true)?$/i.test(a)) &&
+      !switches.some(a => /^-whatif:\$false$/i.test(a)) &&
+      !paths.some(t => isFlagFile(pathArgument(t).replace(/^-(?:literalpath|path):/i, ''), cwd));
+  }
+  if (verb === 'kill' && mode === 'bash' && verbSet === KILL_VERBS)
+    return args[0] === '-0' || (args[0] === '-s' && args[1] === '0');
+  if (verb !== 'git' || verbSet === FLAG_VERBS) return false;
+  const at = gitSubcommandIndex(args);
+  if (args[at] === 'grep') return true;
+  if (args[at] !== 'rm' && args[at] !== 'clean') return false;
+  for (let i = at + 1; i < args.length && args[i] !== '--'; i++) {
+    const arg = args[i];
+    if (/^(?:--exclude|--pathspec-from-file)$/.test(arg)) { i++; continue; }
+    if (arg === '--dry-run') return true;
+    if (args[at] === 'clean' && /^-[^-]*e/.test(arg)) {
+      const e = arg.indexOf('e');
+      if (arg.slice(1, e).includes('n')) return true;
+      if (e === arg.length - 1) i++;
+    } else if (/^-[a-zA-Z]*n[a-zA-Z]*$/.test(arg)) return true;
+  }
+  return false;
 }
 // env grep 'rm -rf' notes.md: a plain prefix in front of a search is still a search.
 function dataBehindPrefix(st, mode) {
@@ -658,27 +780,52 @@ function dataBehindPrefix(st, mode) {
     DATA_VERBS.has(normalizeWord(ts[1].value)) && !ts.some(t => /^[|;&]$/.test(t.value));
 }
 
-function scopedCheck(cmd, mode, verbSet, check, alsoJudge) {
+function scopedCheck(cmd, mode, verbSet, check, alsoJudge, initialCwd, selection = '') {
   const c = String(cmd || '');
   if (!c) return { hit: null, fallback: false };
   try {
-    const tops = splitStatements(c, mode, true);
-    if (!tops.length) return { hit: check(c), fallback: true };
+    const tracksPaths = verbSet === FLAG_VERBS || verbSet === DESTRUCTIVE_VERBS;
+    const tops = splitStatements(c, mode, true, false, tracksPaths);
+    if (!tops.length) return { hit: check(c, mode, initialCwd), fallback: true };
     const judged = [];
+    const context = [];
+    const locationAfter = trackLocations(mode);
+    let cwd = initialCwd;
     let qualified = false;
     for (const top of tops) {
+      if (typeof top !== 'string') {
+        // Replay outer cd/assignment history so cd -, pushd and variables are inherited.
+        // Changes in this group must never enter the parent's subsequent checks.
+        const inner = scopedCheck([...context, top.subshell].join('\n'), mode, verbSet, check, alsoJudge, initialCwd, selection);
+        if (inner.hit) return inner;
+        continue;
+      }
       let q = false;
       let topText = top;
-      for (const st of splitStatements(top, mode)) {
-        const payload = shellPayload(st, mode);
-        if (payload !== null) {
-          const inner = scopedCheck(payload, 'bash', verbSet, check, alsoJudge);
-          if (inner.hit) return inner;
-          if (inner.qualified) q = true;
-          if (topText.includes(st)) topText = topText.split(st).join(inner.qualified ? inner.text : 'true');
-          continue;
+      for (const original of splitStatements(top, mode)) {
+        const stages = [];
+        for (const stage of pipeStages(original, mode)) {
+          const payload = shellPayload(stage, mode);
+          const actions = findActions(stage, mode);
+          if (payload || actions) {
+            const fragments = actions ? [actions.selection] : [];
+            // A find child operating on {} also touches files selected by the outer search.
+            for (const code of payload ? [payload.text] : actions.commands) {
+              const selected = actions && code.includes('{}') ? actions.selection : selection;
+              const inner = scopedCheck(code, payload ? payload.mode : mode, verbSet, check, alsoJudge, cwd, selected);
+              if (inner.hit) return inner;
+              if (inner.qualified && (!payload || payload.mode === mode)) fragments.push(inner.text);
+            }
+            // A redirect on the wrapper is opened by the outer shell.
+            if (verbSet === FLAG_VERBS) {
+              for (const r of outputRedirects(stage, mode)) if (r.value) fragments.push(': ' + stage.slice(r.start, r.end));
+            }
+            stages.push(fragments.join('|') || 'true');
+          } else stages.push(readOnlyStage(stage, mode, verbSet, cwd) ? 'true' : stage);
         }
-        if (dataBehindPrefix(st, mode)) {
+        const st = stages.join('|');
+        if (st !== original && topText.includes(original)) topText = topText.replace(original, () => st);
+        if (verbSet !== FLAG_VERBS && dataBehindPrefix(st, mode)) {
           if (topText.includes(st)) topText = topText.split(st).join('true');
           continue;
         }
@@ -686,21 +833,26 @@ function scopedCheck(cmd, mode, verbSet, check, alsoJudge) {
         q = true;
         const clean = verbSet === FLAG_VERBS ? st : sanitizeGit(st, mode);
         if (clean !== st && topText.includes(st)) topText = topText.split(st).join(clean);
-        const hit = check(clean);
+        const hit = check(clean, mode, cwd, selection);
         if (hit) return { hit, fallback: false };
       }
       if (q) qualified = true;
-      if (q || isContextStatement(top, mode) || (alsoJudge && alsoJudge.test(top))) judged.push(topText);
+      const setsContext = isContextStatement(top, mode);
+      if (q || setsContext || (alsoJudge && alsoJudge.test(top))) judged.push(topText);
+      if (tracksPaths) {
+        if (setsContext) context.push(top);
+        cwd = locationAfter(top, cwd);
+      }
     }
     // Splitting at `(` / `)` / `$(` can cut one command into pieces that are each harmless
     // (`Remove-Item -Path (Join-Path $d 'x') -Recurse -Force`, `Stop-Process -Id (Get-Process X).Id`), and the
     // victim can come from an earlier statement (`$p = Get-Process WindowsTerminal; Stop-Process -Id $p.Id`).
     // So the dangerous top-level statements are also judged together, with the cd / assignment statements
     // around them -- but not with statements that only carry data (echo, grep, a commit message).
-    if (qualified) { const hit = check(judged.join('\n')); if (hit) return { hit, fallback: false }; }
+    if (qualified) { const hit = check(judged.join('\n'), mode, initialCwd, selection); if (hit) return { hit, fallback: false }; }
     return { hit: null, fallback: false, qualified, text: judged.join('\n') };
   } catch (_) {
-    return { hit: check(c), fallback: true };
+    return { hit: check(c, mode, initialCwd, selection), fallback: true };
   }
 }
 
@@ -712,23 +864,54 @@ const PW_MUTATION = new Set([
   'browser_drag', 'browser_drop', 'browser_run_code_unsafe', 'browser_run_code',
   'browser_mouse_click_xy', 'browser_mouse_drag_xy',
 ]);
-function looksLikeWrite(input) {
+// Mark only fill calls whose receiver is the result of Array(...) or Array.from(...).
+// Keep both argument lists intact so a page mutation inside either is still visible.
+function maskArrayFill(code) {
+  const tokens = code.matchAll(/"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\/|[\w$]+|[^\s]/g);
+  const stack = [], offsets = new Set();
+  const history = ['', '', '', ''];
+  let closedArray = false;
+  for (const { 0: tok, index } of tokens) {
+    if (tok.startsWith('//') || tok.startsWith('/*')) continue;
+    if (tok === '.' && closedArray) offsets.add(index);
+    closedArray = false;
+    if (tok === '(') {
+      const [before, a, dot, last] = history;
+      stack.push((last === 'Array' && dot !== '.') ||
+        (a === 'Array' && before !== '.' && dot === '.' && last === 'from'));
+    } else if (tok === ')') closedArray = stack.pop();
+    history.push(tok);
+    history.shift();
+  }
+  return code.replace(/\.\s*fill\s*\(/gi, (match, at) => offsets.has(at) ? '(' : match);
+}
+
+function looksLikeWrite(input, allowOmit = false) {
   // Inspect unescaped code as well as structured options (including nested browser_batch input).
   // Action words in selectors, GET URLs and comparisons are data, not write operations.
   const strings = [];
+  let guardedCredentials = false;
   function collect(value) {
     if (typeof value === 'string') strings.push(value);
-    else if (value && typeof value === 'object') for (const v of Object.values(value)) collect(v);
+    else if (value && typeof value === 'object') {
+      for (const [key, v] of Object.entries(value)) {
+        if (/^credentials$/i.test(key) && !(allowOmit && v === 'omit')) guardedCredentials = true;
+        collect(v);
+      }
+    }
   }
   collect(input);
   const s = strings.join('\n') + '\n' + JSON.stringify(input || {});
   const actions = 'post|put|delete|patch|upload|publish|click|submit|requestSubmit|sendBeacon|dispatchEvent|fill|type|press|selectOption|setInputFiles|dragTo';
-  return new RegExp('(?:\\.\\s*(?:' + actions + ')|\\[\\s*[\'"](?:' + actions + ')[\'"]\\s*\\])\\s*\\(', 'i').test(s) ||
+  const methodCall = new RegExp('(?:\\.\\s*(?:' + actions + ')|\\[\\s*[\'"](?:' + actions + ')[\'"]\\s*\\])\\s*\\(', 'i');
+  return strings.some(code => methodCall.test(code.includes('Array') ? maskArrayFill(code) : code)) ||
          /\b(post|put|delete|patch|upload|publish)\s*\(/i.test(s) ||
          /\b(sendBeacon|dispatchEvent)\s*\(/i.test(s) ||
          /(?:\bmethod|['"]method['"])\s*:\s*['"](POST|PUT|DELETE|PATCH)['"]/i.test(s) ||
          /\.open\s*\(\s*['"](POST|PUT|DELETE|PATCH)['"]/i.test(s) ||
-         /(?:\bcredentials|['"]credentials['"])\s*:/i.test(s) ||
+         guardedCredentials || strings.some(code => allowOmit
+           ? /(?:\bcredentials|['"]credentials['"])\s*:(?!\s*(['"])omit\1\s*[,}])/i.test(code)
+           : /(?:\bcredentials|['"]credentials['"])\s*:/i.test(code)) ||
          /X-WP-Nonce/i.test(s) || /access_token/i.test(s) ||
          /\.(value|innerHTML|outerHTML|textContent|innerText)\s*=(?!=)/i.test(s);
 }
@@ -740,23 +923,69 @@ const CIC_MUTATION = new Set([
 ]);
 
 // ---- playwright-cli run-code allowlist (optional) ----
-// Every playwright-cli run-code call in command position. Returns its token lists; null marks a call hidden inside
-// a wrapper's quoted text, which cannot be judged and so counts as unlisted.
-const PW_CLI = /(?:playwright[-_]cli(?:\.cmd|\.ps1)?\b|@playwright\/cli\b)/i;
-const RUN_CODE = /\brun[-_]code\b/i;
+// Locate an executable after assignments and common command prefixes.
+const PREFIX_VALUE_OPTIONS = {
+  env: /^(?:-u|--unset|-a|--argv0)$/,
+  exec: /^-a$/,
+  nice: /^(?:-n|--adjustment)$/,
+  sudo: /^(?:-[uUgChpTrt]|--user|--other-user|--group|--host|--prompt|--command-timeout|--role|--type|--close-from|--chroot)$/,
+  time: /^(?:-[fo]|--format|--output)$/,
+};
+function executableIndex(ts, writerLocation) {
+  let i = 0;
+  while (i < ts.length) {
+    if (isEnvAssignment(ts[i].value) || /^[{}()!]+$/.test(ts[i].raw)) { i++; continue; }
+    const prefix = normalizeWord(ts[i].value);
+    if (!/^(env|command|builtin|exec|nohup|sudo|time)$/.test(prefix) && !(writerLocation && prefix === 'nice')) break;
+    i++;
+    while (i < ts.length && ts[i].value.startsWith('-')) {
+      const option = ts[i].value;
+      if (writerLocation && option === '--') { i++; break; }
+      if (writerLocation && prefix === 'command' && /^-[pVv]*[vV]/.test(option)) return ts.length;
+      if (writerLocation && (prefix === 'env' || prefix === 'sudo')) {
+        const short = prefix === 'env' ? '-C' : '-D';
+        if (option.startsWith(short) || /^--chdir(?:=|$)/.test(option)) {
+          const dest = option === short || option === '--chdir' ? ts[++i]?.value :
+            option.slice(option.startsWith(short) ? 2 : 8);
+          writerLocation.cwd = resolveShellPath(dest, writerLocation.cwd) || null;
+          i++;
+          continue;
+        }
+      }
+      if (writerLocation ? PREFIX_VALUE_OPTIONS[prefix]?.test(option) :
+          /^(-[uUgChpTrtD]|--user|--other-user|--group|--unset|--chdir|--host|--prompt|--command-timeout|--role|--type|--close-from|--chroot)$/.test(option)) i++;
+      i++;
+    }
+  }
+  return i;
+}
 function runCodeCalls(cmd, mode, out) {
   for (const top of splitStatements(cmd, mode, true)) {
     for (const st of splitStatements(top, mode)) {
-      const payload = shellPayload(st, mode);
-      if (payload !== null) { runCodeCalls(payload, 'bash', out); continue; }
       for (const stage of pipeStages(st, mode)) {
-        const ts = shellTokens(stage, mode);
-        const text = ts.map(t => t.value).join(' ');
-        if (!PW_CLI.test(text) || !RUN_CODE.test(text)) continue;
-        const v = stageVerbs(stage, mode)[0];
-        if (v === 'git' || DATA_VERBS.has(v)) continue;
-        const at = ts.findIndex(t => /^run[-_]code$/i.test(t.value));
-        out.push(at >= 0 && ts.some(t => PW_CLI.test(t.value)) ? ts.slice(at + 1) : null);
+        const payload = shellPayload(stage, mode);
+        if (payload) { runCodeCalls(payload.text, payload.mode, out); continue; }
+        const actions = findActions(stage, mode);
+        if (actions) {
+          for (const action of actions.commands) runCodeCalls(action, mode, out);
+          continue;
+        }
+        const ts = shellTokens(withoutOutputRedirects(stage, mode), mode);
+        let i = executableIndex(ts);
+        if (ts[i] && normalizeWord(ts[i].value) === 'npx') {
+          i++;
+          while (ts[i] && ts[i].value.startsWith('-')) {
+            if (/^(?:-p|--package)$/.test(ts[i].value)) i++;
+            i++;
+          }
+        }
+        if (!ts[i] || (!/^playwright[-_]cli$/.test(normalizeWord(ts[i].value)) && ts[i].value !== '@playwright/cli')) continue;
+        i++;
+        while (ts[i] && ts[i].value.startsWith('-')) {
+          if (/^(?:-s|--session|--config)$/.test(ts[i].value)) i++;
+          i++;
+        }
+        if (ts[i] && /^run[-_]code$/i.test(ts[i].value)) out.push(ts.slice(i + 1));
       }
     }
   }
@@ -769,18 +998,12 @@ function runCodeAllowed(calls) {
   const listed = lines.map(l => l.trim()).filter(l => l && !l.startsWith('#')).map(norm);
   const isListed = x => { const v = norm(x); return listed.some(t => v === t || v.endsWith('/' + t)); };
   return calls.every(args => {
-    if (!args) return false;
     const scripts = [];
     for (let i = 0; i < args.length; i++) {
       const v = args[i].value;
-      if (/^\d*>/.test(v)) {              // redirect: its target is not a script
-        if (/>$/.test(v)) i += args[i + 1] && args[i + 1].value === '&' ? 2 : 1;
-        continue;
-      }
       if (v === '--filename') { if (!args[i + 1]) return false; scripts.push(args[++i].value); continue; }
       if (v.startsWith('--filename=')) { scripts.push(v.slice(11)); continue; }
-      if (v.startsWith('-')) return false; // inline code and unknown options are not judged
-      scripts.push(v);
+      return false; // Positional arguments are executable code, including path-shaped strings.
     }
     return scripts.length > 0 && scripts.every(isListed);
   });
@@ -793,7 +1016,7 @@ const FLAG_ANY_WRITE = new RegExp('(?<![.\\w-])(' + FLAG_WRITE_VERBS + ')\\b', '
 const FLAG_API = /\b(writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|mkdirSync|write_text|write_bytes|touch)\s*\(|\[(System\.)?IO\.File\]::(WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|AppendAllLines|Create|Copy|Move|OpenWrite)\s*\(|\bopen(?:Sync)?\s*\([\s\S]*?,\s*(?:mode\s*=\s*)?['"](?:[wax][b+]*|r(?:b\+|\+b?))['"]|\bopen(?:Sync)?\s*\([^\n]*\bO_(CREAT|WRONLY|RDWR)\b|\bopen\s+\w+\s*,\s*['"]>>?['"]/i;
 
 function mentionsFlagPath(s) {
-  if (/guard-allow|\.claude[\\/]+hooks[\\/]+guard[-\w.]*/i.test(s)) return true;
+  if (/guard-allow/i.test(s)) return true;
   // A glob is dangerous when it can expand to the guard-allow directory, not merely any guard-* name.
   const parts = String(s).match(/guard-[a-z0-9_*?\[\]-]+/gi) || [];
   return parts.some(part => {
@@ -802,7 +1025,321 @@ function mentionsFlagPath(s) {
   });
 }
 
-function flagRedirectTargets(stmt, mode) {
+const HOOK_MUTATORS = new Set('rm unlink truncate remove-item ri del rd rmdir erase clear-content clc clear-item cli'.split(' '));
+const COPY_VERBS = new Set(['cp', 'copy-item', 'copy', 'cpi']);
+const MOVE_VERBS = new Set(['mv', 'move-item', 'move', 'mi']);
+const CONTENT_VERBS = new Set(['set-content', 'add-content', 'sc', 'ac', 'out-file']);
+const HOOK_PATH_TEXT = /\.claude[\\/]+hooks[\\/]+(?:test-)?guard[-\w.]*/i;
+const HOOK_NAMES = new Set(['guard.js', 'test-guard.js', 'guard-runcode-allowlist.txt']);
+
+function slashPath(value) {
+  return String(value || '').replace(/\\/g, '/').replace(/^\/(?:cygdrive\/)?([a-z])(?:\/|$)/i,
+    (_, drive) => drive.toUpperCase() + ':/');
+}
+
+function pathArgument(token) {
+  // Retain the separators of an unquoted drive path when interpreting it as a Windows path.
+  return /^(?:[a-z]:\\|\.{1,2}\\)[^'"\s]*$/i.test(token.raw) ? token.raw : token.value;
+}
+
+function resolveShellPath(value, cwd) {
+  if (!value) return '';
+  const s = slashPath(value).replace(/^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=\/|$)/i,
+    () => slashPath(HOME));
+  if (/[$%\x60]/.test(s)) return '';
+  const base = slashPath(cwd);
+  const absolute = /^(?:[a-z]:\/|\/)/i.test(s) ? s : base && base + '/' + s;
+  if (!absolute) return '';
+  if (/^(?:[a-z]:\/|\/\/)/i.test(absolute)) return path.win32.normalize(absolute).replace(/\\/g, '/');
+  return path.posix.normalize(absolute);
+}
+
+function trackLocations(mode) {
+  const paths = new Map(), stack = [];
+  let previous = null;
+  const key = name => mode === 'ps' ? name.toLowerCase() : name;
+  return (stage, cwd) => {
+    const text = joinContinuations(stage, mode).trim();
+    const assignment = (mode === 'ps' ? /^\$(\w+)\s*([-+*/%]?=)\s*(.*)$/s : /^([A-Za-z_]\w*)(\+?=)(.*)$/s).exec(text);
+    if (assignment) {
+      const [, name, operator, rhs] = assignment;
+      paths.delete(key(name));
+      if (operator !== '=') return cwd;
+      const words = shellTokens(rhs, mode);
+      if (words.length === 1 && !/[$\x60]/.test(rhs) &&
+          (/^(["'])[\s\S]*\1$/.test(rhs) || (mode === 'bash' && !/[;&|()<>{}]/.test(rhs)))) {
+        paths.set(key(name), pathArgument(words[0]));
+      }
+      return cwd;
+    }
+    const ts = shellTokens(text, mode);
+    if (!ts.length) return cwd;
+    const verb = normalizeWord(ts[0].value);
+    if (/^(?:popd|pop-location)$/.test(verb)) {
+      previous = cwd || null;
+      return stack.length ? stack.pop() : null;
+    }
+    if (!/^(?:cd|chdir|pushd|set-location|sl|push-location)$/.test(verb)) return cwd;
+    if (verb === 'pushd' || verb === 'push-location') stack.push(cwd);
+    const dest = ts.slice(1).find(t => t.value !== '--' && !/^-(?:literalpath|path|passthru)$/i.test(t.value) &&
+      !((verb === 'cd' || verb === 'pushd') && /^-[LPe@]+$/.test(t.value)));
+    const last = previous;
+    previous = cwd || null;
+    if (!dest) return resolveShellPath('~', cwd);
+    if (verb === 'cd' && dest.value === '-') return last;
+    let value = pathArgument(dest).replace(/^-(?:literalpath|path):/i, '');
+    const ref = /^\$(?:\{(\w+)\}|(\w+))$/.exec(value) || /^\$\{(\w+)\}(?=\s|$)/.exec(text.slice(dest.start));
+    if (ref && !dest.raw.startsWith("'") && paths.has(key(ref[1] || ref[2]))) value = paths.get(key(ref[1] || ref[2]));
+    const resolved = resolveShellPath(value, cwd);
+    // null means an unresolved move. An omitted hook cwd can still carry a known relative suffix.
+    return resolved || (cwd !== null && value && !/[$%\x60]/.test(value) ? value : null);
+  };
+}
+
+const pathKey = s => process.platform === 'win32' ? s.toLowerCase() : s;
+const HOOK_DIR = pathKey(resolveShellPath('~/.claude/hooks'));
+const RUNNING_HOOK_DIR = pathKey(slashPath(path.dirname(__filename)));
+const FLAG_DIR = pathKey(resolveShellPath('~/.claude/guard-allow'));
+const FLAG_NAMES = ['destructive', 'publish'];
+// The folders themselves. Their parent .claude folders are guarded as a source (moving them away),
+// but files and folders may still be moved or copied into them (checked by the name they land on).
+const GUARDED_PARENTS = [...new Set([HOOK_DIR, RUNNING_HOOK_DIR].filter(d => path.posix.basename(d) === 'hooks' && path.posix.basename(path.posix.dirname(d)) === '.claude').map(d => path.posix.dirname(d)))];
+const GUARDED_LEAF_DIRS = [HOOK_DIR, FLAG_DIR, RUNNING_HOOK_DIR];
+const GUARDED_DIRS = [...GUARDED_PARENTS, ...GUARDED_LEAF_DIRS];
+const GUARDED_FILES = [HOOK_DIR, RUNNING_HOOK_DIR].flatMap(dir => [...HOOK_NAMES].map(name => dir + '/' + name));
+const FLAG_FILES = FLAG_NAMES.map(name => FLAG_DIR + '/' + name);
+
+// Match known targets even when a flag or an installed hook does not yet exist.
+function matchesKnownPath(value, cwd, mode, targets) {
+  const resolved = pathKey(resolveShellPath(value, cwd)).replace(/\/$/, '');
+  if (targets.includes(resolved)) return true;
+  if (!/[*?\[]/.test(resolved)) return false;
+  const parts = resolved.split('/').map(part => /[*?\[]/.test(part) ? filenameGlob(part, mode) : part);
+  return targets.some(target => {
+    const names = target.split('/');
+    return parts.length === names.length && parts.every((part, i) =>
+      typeof part === 'string' ? part === names[i] : !part || part.test(names[i]));
+  });
+}
+
+function isHookFile(value, cwd, globMode, exclusions = []) {
+  const file = pathKey(resolveShellPath(value, cwd));
+  if (!file) return HOOK_PATH_TEXT.test(value);
+  const dir = path.posix.dirname(file);
+  if (dir !== HOOK_DIR && dir !== RUNNING_HOOK_DIR) return false;
+  const name = path.posix.basename(file);
+  if (HOOK_NAMES.has(name)) return true;
+  return globMode && /[*?\[]/.test(name) &&
+    globMatchesEntry(file, exclusions, globMode, entry => HOOK_NAMES.has(pathKey(entry)));
+}
+
+function isFlagFile(value, cwd) {
+  const file = pathKey(resolveShellPath(value, cwd));
+  if (file && FLAG_NAMES.some(name => file === FLAG_DIR + '/' + name)) return true;
+  if (file && /[*?]/.test(file)) {
+    const glob = file.split(/(\*|\?)/).map(part => part === '*' ? '[^/]*' : part === '?' ? '[^/]' :
+      part.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('');
+    const pattern = new RegExp('^' + glob + '$');
+    if (FLAG_NAMES.some(name => pattern.test(FLAG_DIR + '/' + name))) return true;
+  }
+  return (!file || /\[/.test(file)) && mentionsFlagPath(value) &&
+    /[\\/](?:destructive|publish|[^\\/]*[*?\[][^\\/]*)$/i.test(value);
+}
+
+const PS_DELETE = new Set(['remove-item', 'ri', 'rm', 'rd', 'rmdir', 'del', 'erase', 'clear-content', 'clear-item', 'clc', 'cli']);
+const DELETE_WORD = /\b(?:Remove-Item|ri|rm|rd|rmdir|del|erase|unlink|unlinkSync|rmSync|rmdirSync|Clear-Content|Clear-Item|os\.(?:remove|removedirs)|File\.delete)\b|\[(?:System\.)?IO\.File\]::Delete\b/i;
+const LITERAL_DELETE_CALL = new RegExp('(?:' + DELETE_WORD.source + String.raw`)\s*\(\s*(['"])([^'"\n]*)\1\s*(?=[,)])`, 'gi');
+function matchesProtected(value) {
+  return !!value && [value, value.replace(/\\/g, '/'), value.replace(/\//g, '\\')].some(s => PROTECTED_RE.test(s));
+}
+
+// Match one directory entry. An unsupported character class leaves the target uncertain.
+function filenameGlob(pattern, mode) {
+  let source = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '*') {
+      if (pattern[i - 1] !== '*') source += '.*';
+    } else if (ch === '?') source += '.';
+    else if (ch === '[') {
+      const end = pattern.indexOf(']', i + 1);
+      if (end < 0) return null;
+      const chars = pattern.slice(i + 1, end);
+      if (!chars || /[[\\]/.test(chars)) return null;
+      source += '[' + (mode === 'ps' ? chars.replace(/^\^/, '\\^') : chars.replace(/^!/, '^')) + ']';
+      i = end;
+    } else source += ch.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+  }
+  try { return new RegExp('^(?:' + source + ')$', mode === 'ps' || process.platform === 'win32' ? 'isu' : 'su'); }
+  catch (_) { return null; }
+}
+
+function globMatchesEntry(resolved, exclusions, mode, check) {
+  if (!resolved || !path.isAbsolute(resolved) || resolved.startsWith('//')) return true;
+  const dir = path.posix.dirname(resolved);
+  if (/[*?\[]/.test(dir)) return true;
+  const basename = path.posix.basename(resolved);
+  const pattern = filenameGlob(basename, mode);
+  if (!pattern) return true;
+  try {
+    // Brackets can also be literal in a quoted operand or a PowerShell -LiteralPath.
+    return fs.readdirSync(dir).some(name =>
+      (pattern.test(name) || pathKey(name) === pathKey(basename)) &&
+      !exclusions.some(ex => ex.test(name)) && check(name, path.posix.join(dir, name)));
+  } catch (_) { return true; }
+}
+
+// Remove only the parameter and its comma-separated values. Keep later operands and pipeline context.
+function psDeleteStage(stage) {
+  const exclusions = [];
+  if (!/-exclude\b/i.test(stage)) return { text: stage, exclusions };
+  const ts = shellTokens(stage, 'ps', true);
+  const first = executableIndex(ts);
+  if (!ts[first] || !PS_DELETE.has(normalizeWord(ts[first].value)) || /\.(?:exe|cmd|bat|ps1)$/i.test(ts[first].value))
+    return { text: stage, exclusions };
+  let text = '', start = 0;
+  for (let i = first + 1; i < ts.length; i++) {
+    const opt = ts[i];
+    if (/^(?:--|--%)$/.test(opt.raw)) break;
+    if (!/^-exclude(?::|$)/i.test(opt.raw)) continue;
+    text += stage.slice(start, opt.start);
+    const inline = opt.value.replace(/^-exclude:?/i, '');
+    if (inline) exclusions.push(filenameGlob(inline, 'ps'));
+    else if (/^-exclude:?$/i.test(opt.raw) && ts[i + 1] && !ts[i + 1].raw.startsWith('-'))
+      exclusions.push(filenameGlob(ts[++i].value, 'ps'));
+    while (ts[i + 1] && /^\s*,\s*$/.test(stage.slice(ts[i].end, ts[i + 1].start)))
+      exclusions.push(filenameGlob(ts[++i].value, 'ps'));
+    start = ts[i].end;
+  }
+  return { text: text + stage.slice(start), exclusions: exclusions.filter(Boolean) };
+}
+
+function touchesProtected(command, mode, cwd, selection) {
+  if (!PROTECTED_RE || !DELETE_WORD.test(command)) return false;
+  const locationAfter = trackLocations(mode);
+  let context = '';
+  for (const st of splitStatements(command, mode, true)) {
+    const stages = pipeStages(st, mode).map(text => mode === 'ps' ? psDeleteStage(text) : { text, exclusions: [] });
+    for (const { text: stage, exclusions } of stages) {
+      if (!DELETE_WORD.test(stage)) continue;
+      const ts = shellTokens(withoutOutputRedirects(stage, mode), mode, mode === 'ps');
+      let first = executableIndex(ts);
+      if (!ts[first]) continue;
+      // Also handle deletion behind xargs, cmd /c and a PowerShell assignment.
+      if (/^(?:xargs|cmd)$/.test(normalizeWord(ts[first].value)) || /^\$\w+\s*=/.test(stage.trim())) {
+        const nested = ts.findIndex((t, i) => i > first && (PS_DELETE.has(normalizeWord(t.value)) || t.value === 'unlink'));
+        if (nested >= 0) first = nested;
+      }
+      const verb = normalizeWord(ts[first].value);
+      if (CONTEXT_VERBS.has(verb)) continue;
+      let args = ts.slice(first + 1).map(pathArgument);
+      let directory = cwd;
+      if (verb === 'git') {
+        const at = gitSubcommandIndex(args);
+        if (args[at] !== 'rm') continue;
+        for (let i = 0; i < at; i++) {
+          if (args[i] === '-C') { const dest = args[++i]; directory = resolveShellPath(dest, directory) || dest; }
+        }
+        args = args.slice(at + 1);
+      } else if (!(PS_DELETE.has(verb) || verb === 'unlink')) {
+        // Inline deletion APIs can take a literal path or an expression assembled at runtime.
+        // The splitter also visits the method name alone before it checks the complete call.
+        if (/^\s*\[(?:System\.)?IO\.File\]::Delete\s*$/i.test(stage)) continue;
+        const calls = [...stage.matchAll(LITERAL_DELETE_CALL)];
+        if (calls.some(m => matchesProtected(m[2]) || matchesProtected(resolveShellPath(m[2], directory)) ||
+          (directory === null && !resolveShellPath(m[2])))) return true;
+        if (calls.length && calls.length === (stage.match(new RegExp(DELETE_WORD.source, 'gi')) || []).length) continue;
+        if ([stage, directory, context].some(matchesProtected)) return true;
+        continue;
+      }
+      let unknown = false, hasTarget = false, options = true;
+      for (let i = 0; i < args.length; i++) {
+        let arg = args[i];
+        if (options && arg === '--') { options = false; continue; }
+        if (options) {
+          if (mode === 'ps' && /^-(?:erroraction|ea|errorvariable|ev|outvariable|ov|warningaction|wa|filter|include|exclude)$/i.test(arg)) { i++; continue; }
+          arg = arg.replace(/^-(?:literalpath|path):/i, '');
+          if (/^-/.test(arg) || (/^(del|rd|erase|rmdir)$/.test(verb) && /^\/[sqfp]$/i.test(arg))) continue;
+        }
+        hasTarget = true;
+        const resolved = resolveShellPath(arg, directory);
+        if (/[*?\[]/.test(arg)) {
+          if (globMatchesEntry(resolved, exclusions, mode, (name, file) => matchesProtected(name) || matchesProtected(file))) return true;
+          continue;
+        }
+        if (directory === null && !resolved) return true;
+        if (exclusions.some(ex => ex.test(path.posix.basename(slashPath(arg))))) continue;
+        if (matchesProtected(arg) || matchesProtected(resolved)) return true;
+        if (/[{}]/.test(arg) || (!resolved && /[$%\x60]/.test(arg))) unknown = true;
+      }
+      if ((!hasTarget || unknown) && [directory, context, selection, ...stages.map(s => s.text)].some(matchesProtected)) return true;
+      if (unknown && selection && shellTokens(selection, mode).some(t =>
+        matchesProtected(resolveShellPath(t.value, directory)))) return true;
+    }
+    if (isContextStatement(st, mode)) {
+      cwd = locationAfter(st, cwd);
+      if (/^\s*(?:\$?\w+|export\s+\w+)\s*=/.test(st)) context += '\n' + st;
+    }
+  }
+  return false;
+}
+
+// opts.mode is 'bash' or 'ps'; opts.noTargetFlag enables cp/mv -T (--no-target-directory) handling.
+function copyWritesTarget(args, isTarget, movedSource, isDestination = isTarget, opts = {}) {
+  let destination, targetDirectory, noTargetDirectory = false;
+  const sources = [], positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (/^-destination:/i.test(a)) destination = a.slice(a.indexOf(':') + 1);
+    else if (/^-destination$/i.test(a)) destination = args[++i];
+    else if (/^-(?:literalpath|path)$/i.test(a)) sources.push(args[++i]);
+    else if (/^-(?:literalpath|path):/i.test(a)) sources.push(a.slice(a.indexOf(':') + 1));
+    else if (/^-(?:erroraction|errorvariable|outvariable|warningaction|filter|include|exclude)$/i.test(a)) i++;
+    else if (opts.noTargetFlag && (a === '-T' || a === '--no-target-directory' || (opts.mode === 'bash' && /^-[a-zA-Z]*T[a-zA-Z]*$/.test(a) && !/^-t/.test(a)))) noTargetDirectory = true;
+    else if (a === '-t' || a === '--target-directory') targetDirectory = args[++i];
+    else if (a.startsWith('--target-directory=')) targetDirectory = a.slice(19);
+    else if (/^-t.+/.test(a)) targetDirectory = a.slice(2);
+    else if (!a.startsWith('-')) positional.push(a);
+  }
+  if (targetDirectory) destination = targetDirectory;
+  else if (destination === undefined && (positional.length > 1 || sources.length)) destination = positional.pop();
+  if (!destination) destination = '.';
+  if (isDestination(destination)) return true;
+  let list = sources.concat(positional);
+  // PowerShell comma lists: check each part as well as the whole token (a quoted path may itself contain a comma).
+  if (opts.mode === 'ps') list = list.flatMap(src => [src, ...String(src).split(',').map(x => x.trim()).filter(Boolean)]);
+  return list.some(src => {
+    if (!src) return false;
+    if (movedSource && movedSource(src)) return true;
+    const base = path.posix.basename(src.replace(/\\/g, '/'));
+    // Copying a folder's contents (cp -T, or src/.) lands its entries directly in the destination,
+    // so the destination itself is checked. The source folder is not read (it may change before the copy runs).
+    if (noTargetDirectory || base === '.' || /[\\/]\.$/.test(src)) return isTarget(destination);
+    return isTarget(destination + '/' + base);
+  });
+}
+
+function contentPathIndex(args) {
+  let positional = -1;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (/^-(?:literalpath|path|filepath)$/i.test(a)) return i + 1;
+    if (/^-(?:literalpath|path|filepath):/i.test(a)) return i;
+    if (/^-(?:value|inputobject|encoding|width|erroraction|filter|include|exclude)$/i.test(a)) i++;
+    else if (!a.startsWith('-') && positional < 0) positional = i;
+  }
+  return positional;
+}
+
+function contentPaths(tokens, mode) {
+  let i = contentPathIndex(tokens.map(t => t.value));
+  if (!tokens[i]) return [];
+  let raw = tokens[i].raw.replace(/^-(?:literalpath|path|filepath):/i, '');
+  while (mode === 'ps' && raw.endsWith(',') && tokens[i + 1]) raw += tokens[++i].raw;
+  return shellTokens(raw, mode, mode === 'ps').map(pathArgument);
+}
+
+function outputRedirects(stmt, mode) {
   // Ignore operators inside quoted arguments/code, including redirects without surrounding spaces.
   const esc = mode === 'ps' ? '`' : '\\';
   const targets = [];
@@ -820,60 +1357,271 @@ function flagRedirectTargets(stmt, mode) {
     }
     if (stmt[i] !== '>') continue;
     // >& with a number or - duplicates a descriptor; with a name it writes a file, like >| does.
-    if (stmt[i + 1] === '&' && /^&\s*(?:\d+|-)(?:\s|$|[;|&])/.test(stmt.slice(i + 1))) continue;
+    let start = i;
+    if (stmt[start - 1] === '&') start--;
+    else {
+      const descriptor = /(?:^|\s)(\d+)$/.exec(stmt.slice(0, i));
+      if (descriptor) start -= descriptor[1].length;
+    }
+    const duplicate = /^>&\s*(?:\d+|-)(?=\s|$|[;|&])/.exec(stmt.slice(i));
+    if (duplicate) {
+      targets.push({ start, end: i + duplicate[0].length });
+      i += duplicate[0].length - 1;
+      continue;
+    }
     const width = /[>|&]/.test(stmt[i + 1] || '') ? 2 : 1;
     const dest = shellTokens(stmt.slice(i + width), mode)[0];
-    if (dest && !/^[|;&{}]$/.test(dest.value)) targets.push(dest.value);
-    i += width - 1;
+    if (dest && !/^[|;&{}]$/.test(dest.raw)) {
+      const end = i + width + dest.end;
+      targets.push({ start, end, value: pathArgument(dest) });
+      i = end - 1;
+    } else i += width - 1;
   }
   return targets;
 }
 
-function isFlagCreation(cmd, mode) {
-  const vars = new Set();
-  let inFlagDir = false;
-  function usesFlagVar(s) {
-    const refs = String(s).match(/\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%/g) || [];
-    return refs.some(ref => vars.has(ref.replace(/[$%{}]/g, '').toLowerCase()));
+function flagRedirectTargets(stmt, mode) {
+  const headers = mode === 'bash' && stmt.includes('<<') && stmt.includes('\n')
+    ? splitStatements(stmt, mode, true, true) : [stmt];
+  return headers.flatMap(header => outputRedirects(header, mode).map(r => r.value).filter(Boolean));
+}
+
+function withoutOutputRedirects(stage, mode) {
+  if (!stage.includes('>')) return stage;
+  let result = '', start = 0;
+  for (const r of outputRedirects(stage, mode)) {
+    result += stage.slice(start, r.start) + ' ';
+    start = r.end;
   }
+  return result + stage.slice(start);
+}
+
+// sed and perl take a program before their input files unless -e (or sed -f) supplies it.
+function inPlaceWrites(verb, args, isTarget) {
+  const operands = [];
+  const editOption = verb === 'sed' ? /^(?:--in-place(?:=|$)|-[nErsuzb]*i)/ : /^-[anplwWTU0-9]*i/;
+  const programOption = verb === 'sed' ? /^(?:-[nErsuzb]*[ef]|--(?:expression|file)(?:=|$))/ : /^-[anplw]*[eE]/;
+  let inPlace = false, hasProgram = false, options = true;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (options && arg === '--') { options = false; continue; }
+    if (!options || !arg.startsWith('-')) { operands.push(arg); continue; }
+    if (editOption.test(arg)) {
+      inPlace = true;
+      continue;
+    }
+    const match = programOption.exec(arg);
+    if (match) {
+      hasProgram = true;
+      if (match[0] === arg && !arg.endsWith('=')) i++;
+    }
+  }
+  return inPlace && operands.slice(hasProgram ? 0 : 1).some(isTarget);
+}
+
+function renameTouchesTarget(args, sourceTarget, destinationTarget) {
+  const positional = [];
+  let source, name;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (/^-(?:literalpath|path)(?::|$)/i.test(arg))
+      source = arg.includes(':') ? arg.slice(arg.indexOf(':') + 1) : args[++i];
+    else if (/^-newname(?::|$)/i.test(arg))
+      name = arg.includes(':') ? arg.slice(arg.indexOf(':') + 1) : args[++i];
+    else if (/^-(?:erroraction|errorvariable|warningaction|outvariable)$/i.test(arg)) i++;
+    else if (!arg.startsWith('-')) positional.push(arg);
+  }
+  if (!source) source = positional.shift();
+  if (!name) name = positional.shift();
+  if (source && sourceTarget(source)) return true;
+  if (!name) return false;
+  if (source && !/[\\/]/.test(name)) name = path.posix.join(path.posix.dirname(slashPath(source)), name);
+  return destinationTarget(name);
+}
+
+function writesFlag(verb, args, flagTarget) {
+  if (verb === 'touch') {
+    let options = true;
+    for (let i = 0; i < args.length; i++) {
+      if (options && args[i] === '--') { options = false; continue; }
+      if (options && /^(?:-r|-t|-d|--reference|--date)$/.test(args[i])) { i++; continue; }
+      if ((!options || !args[i].startsWith('-')) && flagTarget(args[i])) return true;
+    }
+    return false;
+  }
+  if (/^(?:ln|install|rsync|xcopy)$/.test(verb))
+    return copyWritesTarget(args, flagTarget);
+  if (verb === 'mklink') return flagTarget(args.find(a => !/^\/[dhj]$/i.test(a)));
+  if (verb === 'robocopy') {
+    const [source, dest, ...files] = args;
+    return !!source && !!dest && (files.length ? files : FLAG_NAMES).some(f => flagTarget(dest + '/' + f));
+  }
+  if (/^(?:new-item|ni)$/.test(verb)) {
+    let name;
+    const paths = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-name$/i.test(a)) name = args[++i];
+      else if (/^-name:/i.test(a)) name = a.slice(6);
+      else if (/^-(?:path|literalpath)$/i.test(a)) paths.push(args[++i]);
+      else if (/^-(?:path|literalpath):/i.test(a)) paths.push(a.slice(a.indexOf(':') + 1));
+      else if (/^-(?:itemtype|type|value|target|erroraction)$/i.test(a)) i++;
+      else if (!a.startsWith('-')) paths.push(a);
+    }
+    if (!name) return paths.some(flagTarget);
+    return (paths.length ? paths : ['.']).some(p => flagTarget(p + '/' + name));
+  }
+  if (verb === 'dd') return args.some(a => a.startsWith('of=') && flagTarget(a.slice(3)));
+  if (/^(?:curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm)$/.test(verb)) {
+    return args.some((a, i) => {
+      if (/^(?:-OutFile(?::|$))/i.test(a)) return flagTarget(a.split(':').slice(1).join(':') || args[i + 1]);
+      const option = verb === 'wget' ? /^(?:-O|--output-document=?)(.*)$/ : /^(?:-o|--output=?)(.*)$/;
+      const m = option.exec(a);
+      return m && flagTarget(m[1] || args[i + 1]);
+    });
+  }
+  return args.some(a => flagTarget(a.replace(/^-(?:path|literalpath|filepath|outfile):/i, '')));
+}
+
+// Inspect literal interpreter destinations without treating the bytes being written as a path.
+// Computed paths and names supplied by a pipeline retain the conservative text check.
+function scriptWritesFlag(code, flagTarget, uncertain) {
+  if (!FLAG_API.test(code)) return false;
+  let hit = false;
+  const copies = /\b(?:copyFile(?:Sync)?|Copy|Move)\s*\(\s*(['"])[^'"\n]*\1\s*,\s*(['"])([^'"\n]+)\2(?=\s*[,)\n])/gi;
+  const writes = /\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|mkdirSync|WriteAll\w+|AppendAll\w+|Create|OpenWrite|open(?:Sync)?|Path)\s*\(\s*(['"])([^'"\n]+)\1(?=\s*[,)\n])/gi;
+  const record = dest => {
+    if (flagTarget(dest)) hit = true;
+    return '';
+  };
+  const rest = code.replace(copies, (_, q1, q2, dest) => record(dest))
+    .replace(writes, (_, quote, dest) => record(dest));
+  return hit || (FLAG_API.test(rest) && uncertain(rest));
+}
+
+function isFlagCreation(cmd, mode, cwd) {
+  const locationAfter = trackLocations(mode);
+  const vars = new Set();
+  const hookVars = new Set();
+  const paths = new Map();
+  function usesVar(s, names) {
+    const refs = String(s).match(/\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%/g) || [];
+    return refs.some(ref => names.has(ref.replace(/[$%{}]/g, '').toLowerCase()));
+  }
+  const expand = arg => arg.replace(/\$\{?([A-Za-z_]\w*)\}?|%([A-Za-z_]\w*)%/g,
+    (ref, a, b) => paths.get((a || b).toLowerCase()) || ref);
+  let targetCwd = cwd;
+  const hookTarget = arg => arg && (isHookFile(expand(arg), targetCwd) || usesVar(arg, hookVars) ||
+    matchesKnownPath(expand(arg), targetCwd, mode, GUARDED_FILES) ||
+    (targetCwd === null && HOOK_NAMES.has(pathKey(path.posix.basename(slashPath(arg)))) && !resolveShellPath(arg)));
+  const dirTarget = arg => arg && matchesKnownPath(expand(arg), targetCwd, mode, GUARDED_DIRS);
+  const leafDirTarget = arg => arg && matchesKnownPath(expand(arg), targetCwd, mode, GUARDED_LEAF_DIRS);
+  const flagTarget = arg => {
+    if (!arg) return false;
+    const value = expand(arg);
+    return isFlagFile(value, targetCwd) || matchesKnownPath(value, targetCwd, mode, FLAG_FILES) ||
+      (targetCwd === null && isFlagFile(value, FLAG_DIR)) || (usesVar(value, vars) &&
+      (/^(?:\$\{?\w+\}?|%\w+%)$/.test(value) || /[\\/](?:destructive|publish)$/i.test(value)));
+  };
+  const writeTarget = arg => flagTarget(arg) || hookTarget(arg);
+  const uncertainFlag = text => usesVar(text, vars) ||
+    (mentionsFlagPath(text) && /\b(?:destructive|publish)\b/i.test(text)) ||
+    (pathKey(resolveShellPath('.', cwd)).replace(/\/$/, '') === FLAG_DIR && /\b(?:destructive|publish)\b/i.test(text));
   for (const rawStmt of splitStatements(cmd, mode, true)) {
     const stmt = joinContinuations(rawStmt, mode);
+    targetCwd = cwd;
     const assignment = /^\s*(?:(?:export|declare|local|readonly|typeset)\s+)?\$?([A-Za-z_]\w*)\s*=\s*([\s\S]*)$/.exec(stmt);
     if (assignment) {
       const key = assignment[1].toLowerCase();
-      if (mentionsFlagPath(assignment[2]) || usesFlagVar(assignment[2])) vars.add(key);
+      const rhs = shellTokens(assignment[2], mode);
+      if (rhs.length === 1) paths.set(key, expand(rhs[0].value));
+      else paths.delete(key);
+      if (mentionsFlagPath(assignment[2]) || usesVar(assignment[2], vars)) vars.add(key);
       else vars.delete(key);
+      if (HOOK_PATH_TEXT.test(assignment[2]) || shellTokens(assignment[2], mode).some(t => hookTarget(t.value))) hookVars.add(key);
+      else hookVars.delete(key);
     }
     for (const target of flagRedirectTargets(stmt, mode)) {
-      if (mentionsFlagPath(target) || usesFlagVar(target) ||
-          (inFlagDir && !/^(?:[A-Za-z]:|[\\/]|\/dev\/|&\d)/.test(target))) return 'guard-allow redirection';
+      if (writeTarget(target)) return 'guard-allow redirection';
     }
     const verbs = stageVerbs(stmt, mode);
-    if (verbs.some(v => /^(cd|chdir|pushd|set-location|sl|push-location)$/.test(v))) {
-      // Parameters such as -Path/-LiteralPath do not change the destination's role.
-      inFlagDir = mentionsFlagPath(stmt) || usesFlagVar(stmt);
-      continue;
+    let legacyHookWriter = false;
+    let wrapperWriter = false;
+    for (const stage of pipeStages(stmt, mode)) {
+      const { text: operands, exclusions } = mode === 'ps' ? psDeleteStage(stage) : { text: stage, exclusions: [] };
+      const ts = shellTokens(withoutOutputRedirects(operands, mode), mode);
+      const location = { cwd };
+      const i = executableIndex(ts, location);
+      if (!ts[i]) continue;
+      targetCwd = location.cwd;
+      const verb = normalizeWord(ts[i].value);
+      const args = ts.slice(i + 1).map(pathArgument);
+      if (CONTENT_VERBS.has(verb)) {
+        if (contentPaths(ts.slice(i + 1), mode).some(writeTarget)) return 'write to a guard file or escape flag';
+        continue;
+      }
+      // In bash, cp -a / --archive copies recursively too.
+      const recurseOption = verb === 'cp' && mode === 'bash' ? /^(?:--recursive|--archive|-[a-zA-Z]*[rRa][a-zA-Z]*)$/ :
+        verb === 'cp' || (verb === 'rm' && mode === 'bash') ? /^(?:--recursive|-[a-zA-Z]*[rR][a-zA-Z]*)$/ : /^-(?:r|re|rec|recu|recur|recurs|recurse)(?::\$true)?$/i;
+      const recursive = args.some(a => recurseOption.test(a));
+      if (COPY_VERBS.has(verb) || MOVE_VERBS.has(verb)) {
+        const move = MOVE_VERBS.has(verb);
+        if (copyWritesTarget(args, a => writeTarget(a) || ((move || recursive) && dirTarget(a)),
+          move && (a => hookTarget(a) || dirTarget(a)),
+          a => writeTarget(a) || ((move || recursive) && leafDirTarget(a)),
+          { mode, noTargetFlag: mode === 'bash' })) return 'move or overwrite a guard path';
+        continue;
+      }
+      if (/^(?:rename-item|ren|rni)$/.test(verb)) {
+        if (renameTouchesTarget(args, a => hookTarget(a) || dirTarget(a), writeTarget)) return 'rename a guard path';
+        continue;
+      }
+      if (/^(?:ln|new-item|ni)$/.test(verb)) {
+        if (writesFlag(verb, args, writeTarget)) return 'create a guard file or escape flag';
+        continue;
+      }
+      if (verb === 'sed' || verb === 'perl') {
+        if (inPlaceWrites(verb, args, writeTarget)) return 'in-place edit of a guard file or escape flag';
+        if (verb === 'sed') continue;
+      }
+      if (recursive && PS_DELETE.has(verb) && args.some(a => dirTarget(a.replace(/^-(?:literalpath|path):/i, ''))))
+        return 'recursive removal of a guard directory';
+      if (HOOK_MUTATORS.has(verb) && args.some(a => isHookFile(a.replace(/^-(?:literalpath|path):/i, ''), targetCwd, mode, exclusions)))
+        return 'change to a guard file';
+      if ((SCRIPT_INTERPS.has(verb) || verb.startsWith('[')) && [...stage.matchAll(LITERAL_DELETE_CALL)].some(m => hookTarget(m[2])))
+        return 'delete a guard file';
+      if ((SCRIPT_INTERPS.has(verb) || verb.startsWith('[')) && scriptWritesFlag(stage, writeTarget, uncertainFlag))
+        return 'guard-allow write or creation';
+      if (FLAG_VERBS.has(verb) && writesFlag(verb, args, flagTarget)) return 'guard-allow write or creation';
+      if ((HOOK_MUTATORS.has(verb) || FLAG_VERBS.has(verb)) && args.some(a => {
+        const operand = a.replace(/^-(?:literalpath|path):/i, '');
+        if (exclusions.length && /[*?\[]/.test(operand)) return false; // already checked against directory entries above
+        return hookTarget(operand) && !exclusions.some(ex => ex.test(path.posix.basename(slashPath(operand))));
+      })) return 'change to a guard file';
+      if (FLAG_VERBS.has(verb) || WRAPPERS.has(verb) || SCRIPT_INTERPS.has(verb) || verb.startsWith('[')) legacyHookWriter = true;
+      if (WRAPPERS.has(verb)) wrapperWriter = true;
     }
+    cwd = locationAfter(stmt, cwd);
     const writer = verbs.some(v => FLAG_VERBS.has(v)) ||
-      (verbs.includes('sed') && /\s-[a-zA-Z]*i\b/.test(stmt)) ||
       (verbs.some(v => WRAPPERS.has(v)) && (FLAG_ANY_WRITE.test(stmt) || FLAG_API.test(stmt))) ||
       (verbs.some(v => SCRIPT_INTERPS.has(v) || /^\[(system\.)?io\.file\]::/.test(v)) && FLAG_API.test(stmt));
-    if (writer && (mentionsFlagPath(stmt) || usesFlagVar(stmt) || inFlagDir)) return 'guard-allow write or creation';
+    if (writer && wrapperWriter && uncertainFlag(stmt)) return 'guard-allow write or creation';
+    if (writer && legacyHookWriter && (HOOK_PATH_TEXT.test(stmt) || usesVar(stmt, hookVars))) return 'guard file write';
   }
   return null;
 }
 
 function main() {
   let raw = '';
-  try { raw = fs.readFileSync(0, 'utf8'); } catch (err) {
-    logEvent(`[${new Date().toISOString()}] FAIL-OPEN stdin read: ${err && err.message || err}\n`);
+  try { raw = fs.readFileSync(0, 'utf8'); } catch (_) {
+    logEvent(`[${new Date().toISOString()}] FAIL-OPEN stdin read: unable to read hook input\n`);
     return allow();
   }
   let data;
   // A PowerShell 5.1 pipe prefixes stdin with one or two BOMs (two when $OutputEncoding = [Text.Encoding]::UTF8);
   // without stripping them all, JSON.parse fails and the guard fails open.
-  try { data = JSON.parse(raw.replace(/^\uFEFF+/, '')); } catch (err) {
-    logEvent(`[${new Date().toISOString()}] FAIL-OPEN JSON parse: ${err && err.message || err}\n`);
+  try { data = JSON.parse(raw.replace(/^\uFEFF+/, '')); } catch (_) {
+    logEvent(`[${new Date().toISOString()}] FAIL-OPEN JSON parse: invalid hook JSON (length=${raw.length})\n`);
     return allow();
   }
 
@@ -888,26 +1636,28 @@ function main() {
     const cwd = String(data.cwd || '');
     // Join line continuations only inside each statement the splitter produced, so a trailing backslash in a
     // quoted heredoc body, a comment or a here-string (where it is literal) cannot swallow the next line.
-    const joinCont = s => joinContinuations(s, mode);
     // Token values per line: keeps statement boundaries so options of one statement never attach to another.
-    const tokenText = s => s.split('\n').map(l => shellTokens(l, mode).map(t => t.value).join(' ')).join('\n');
+    const tokenText = s => s.split('\n').map(l => shellTokens(l, 'bash').map(t => t.value).join(' ')).join('\n');
     // The escape flags are for the human only. Creating one from inside the agent would let it lift
     // the guard by itself, so these writes have no escape. (Reading and deleting flags stay allowed.)
     // isFlagCreation re-splits its input and joins continuations per statement itself.
-    const f = scopedCheck(cmdText, mode, FLAG_VERBS, c => isFlagCreation(c, mode));
+    const f = scopedCheck(cmdText, mode, FLAG_VERBS, isFlagCreation, null, cwd);
     if (f.hit) return deny(tool, 'creating a guard-allow escape flag or changing the guard files from inside Claude Code (only you should do this, from your own shell or editor)');
-    const d = scopedCheck(cmdText, mode, DESTRUCTIVE_VERBS, c =>
-      isDestructiveCommand(joinCont(c), cwd) || (mode === 'bash' ? isDestructiveCommand(tokenText(joinCont(c)), cwd) : null));
+    const d = scopedCheck(cmdText, mode, DESTRUCTIVE_VERBS, (c, shell, directory, selection) => {
+      const joined = joinContinuations(c, shell);
+      return isDestructiveCommand(joined, directory, shell, selection) ||
+        (shell === 'bash' ? isDestructiveCommand(tokenText(joined), directory, shell, selection, false) : null);
+    }, null, cwd);
     if (d.fallback) logEvent(`[${new Date().toISOString()}] SCOPE-FALLBACK ${tool} :: destructive check used legacy whole-text scan\n`);
     if (d.hit) {
       if (!flag('destructive')) return deny(tool, `destructive command (${d.hit})`);
       logEvent(`[${new Date().toISOString()}] ALLOW(escape:destructive) ${tool} :: ${d.hit}\n`);
     } else {
-      const legacy = isDestructiveCommand(cmdText);
+      const legacy = isDestructiveCommand(cmdText, cwd, mode);
       if (legacy) logEvent(`[${new Date().toISOString()}] ALLOW(scope:data) ${tool} :: legacy would deny "${legacy}" -- pattern is data, not a command\n`);
     }
     // unsafe process termination: same destructive escape
-    const k = scopedCheck(cmdText, mode, KILL_VERBS, c => isProcessKill(joinCont(c), mode), /\.(Kill|CloseMainWindow|Terminate)\s*\(/i);
+    const k = scopedCheck(cmdText, mode, KILL_VERBS, (c, shell) => isProcessKill(joinContinuations(c, shell), shell), /\.(Kill|CloseMainWindow|Terminate)\s*\(/i);
     if (k.fallback) logEvent(`[${new Date().toISOString()}] SCOPE-FALLBACK ${tool} :: kill check used legacy whole-text scan\n`);
     if (k.hit) {
       if (!flag('destructive')) return deny(tool, `unsafe process termination (${k.hit}). Kill by explicit PID instead: keep the PID from Start-Process -PassThru and use Stop-Process -Id <pid>.`);
@@ -933,7 +1683,7 @@ function main() {
   if (pwPrefix) {
     const short = tool.slice(pwPrefix[0].length);
     if (short === 'browser_evaluate') {
-      if (looksLikeWrite(input)) {
+      if (looksLikeWrite(input, true)) {
         if (!flag('publish')) return deny(tool, 'browser_evaluate with write-shaped code (publish/upload path)');
         logEvent(`[${new Date().toISOString()}] ALLOW(escape:publish) ${tool} :: write-shaped evaluate\n`);
       }
@@ -976,8 +1726,8 @@ function main() {
 }
 
 if (require.main === module) {
-  try { main(); } catch (err) {
-    logEvent(`[${new Date().toISOString()}] FAIL-OPEN main: ${err && err.message || err}\n`);
+  try { main(); } catch (_) {
+    logEvent(`[${new Date().toISOString()}] FAIL-OPEN main: unexpected hook error\n`);
     allow();
   }
 }

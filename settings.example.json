@@ -1,5 +1,5 @@
 {
-  "_comment": "Merge the 'hooks' and 'permissions' sections into ~/.claude/settings.json. Replace <HOME> with your home directory using FORWARD slashes (e.g. C:/Users/you or /Users/you), or generate this file with: node tools/install.js --print-settings",
+  "_comment": "Merge hooks and permissions into the settings.json Claude Code reads. For the default install, replace <HOME> with your home directory using forward slashes. For a trial copy, use node tools/install.js --home <folder> --print-settings to generate the hook command and Edit rules for the installed files.",
   "hooks": {
     "PreToolUse": [
       {
@@ -43,7 +43,8 @@
       "Bash(git push --force origin main*)",
       "Bash(git push -f origin main*)",
       "Edit(~/.claude/guard-allow/**)",
-      "Edit(~/.claude/hooks/guard*)"
+      "Edit(~/.claude/hooks/guard*)",
+      "Edit(~/.claude/hooks/test-guard.js)"
     ],
     "ask": [
       "Bash(rm -rf *)",
